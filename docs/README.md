@@ -15,6 +15,15 @@ from the shipped documentation surface.
 - `current_milestone_snapshot.md`: compact status snapshot for the current
   handoff point.
 
+## Proposed work
+
+[PlayLatch radio prototype plan](product_direction_plan.md) uses the same
+authored edits to guide mesh simplification and test the regenerated radio in Godot.
+
+[Research on agent-assisted scene authoring](agentic_scene_authoring_research.md)
+compares existing systems, reports a Blender round-trip test and proposes a way
+to preserve artist edits when a new mesh changes the original part boundaries.
+
 ## Documentation Rules
 
 - Keep active commands in `README.md`, `active_workflow.md`, and

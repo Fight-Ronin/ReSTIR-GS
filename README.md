@@ -1,6 +1,8 @@
-# ReSTIR-GS
+# PlayLatch
 
-Windows-first research prototype for visibility-aware ReSTIR on registered 3D Gaussian Splatting assets.
+PlayLatch explores how to preserve artist edits and gameplay interactions when a scanned game asset is restyled or simplified. The [radio prototype plan](docs/product_direction_plan.md) describes the first experiment.
+
+The current implementation is ReSTIR-GS, a Windows-first research prototype for visibility-aware ReSTIR on registered 3D Gaussian Splatting assets.
 
 <p align="center">
   <img src="docs/assets/readme_hero.png" alt="ReSTIR-GS visibility-aware ReSTIR renderer overview">

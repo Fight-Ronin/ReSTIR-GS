@@ -1,0 +1,9 @@
+{
+  "metric": "Euclidean distance from visible red ink centroid to manually selected reference point, in native 960x540 pixels; missing mark fails",
+  "max_error_per_view_px": 4,
+  "basis": "approximately half the width of the reference stripe at play distance",
+  "reference_center_px": {
+    "heldout_left.png": [640, 277],
+    "heldout_right.png": [610, 278]
+  }
+}
