@@ -1,8 +1,0 @@
-{
-  "asset_id": "bedroom",
-  "workspace": "outputs/gsgen",
-  "source": {
-    "kind": "images",
-    "path": "data/gs_gen/bedroom/source_images"
-  }
-}

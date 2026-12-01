@@ -1,2 +1,0 @@
-"""ReSTIR-GS prototype package."""
-
