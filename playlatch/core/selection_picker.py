@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
@@ -241,7 +241,8 @@ class PickerHandler(BaseHTTPRequestHandler):
                 self._send(200, "text/html; charset=utf-8", HTML.encode())
             elif url.path == "/api/state":
                 self._json(200, dict(capture_id=session.capture_id, selection=session.selection,
-                                     frames=session.frames_summary(), export_command=self.server.export_command))
+                                     saved=session.output_path.is_file(), frames=session.frames_summary(),
+                                     export_command=self.server.export_command))
             elif url.path == "/api/frame":
                 query = parse_qs(url.query)
                 if len(query.get("stamp", [])) != 1:
@@ -264,7 +265,8 @@ class PickerHandler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/shutdown":
                 self._json(200, {"closed": True})
-                self.server.shutdown()
+                self.wfile.flush()
+                Thread(target=self.server.shutdown, daemon=True).start()
                 return
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length <= 8 * 1024 * 1024:
@@ -332,7 +334,8 @@ figure{margin:1rem 0;padding-top:1rem;border-top:1px solid #394649}figure img{di
 <label>Max RGB <input type="number" id="max_rgb" min="0" max="255"></label></div>
 <label><input type="checkbox" id="visual">Visual only</label></div></div>
 <p id="help"></p></aside></main>
-<footer id="actions" inert><button id="preview">Preview</button><button id="save">Save selection.json</button></footer>
+<footer id="actions" inert><button id="preview">Preview</button><button id="save">Save selection.json</button>
+<button id="finish">Done &amp; close</button></footer>
 <pre id="message" role="status">Loading fit frames…</pre><section id="results" aria-label="Preview results"></section>
 <script>
 "use strict";
@@ -340,6 +343,7 @@ const el = id => document.getElementById(id);
 const canvas = el("drawing"), ctx = canvas.getContext("2d");
 let state, config, group = "parts", index = -1, frameIndex = 0, ring = "outline";
 let photo = null, drag = null, loadId = 0, revision = 0, busy = false;
+let savedRevision = -1, confirmExit = false;
 const mark = () => config?.[group][index];
 const frame = () => state.frames[frameIndex];
 function note(text="", error=false) {
@@ -348,6 +352,7 @@ function note(text="", error=false) {
 }
 function changed() {
   revision++;
+  confirmExit=false;
   el("results").replaceChildren();
   note();
 }
@@ -544,10 +549,12 @@ canvas.onpointerup=e=>{
 async function submit(save) {
   if (busy) return;
   const start=revision;
-  busy=true; el("save").disabled=el("preview").disabled=true;
+  confirmExit=false;
+  busy=true; el("finish").disabled=el("save").disabled=el("preview").disabled=true;
   note(save?"Validating and saving…":"Fitting selection…");
   try {
     const res=await api(save?"/api/save":"/api/preview",config);
+    if (save) savedRevision=start;
     if (start!==revision) {note(save?"Saved the submitted version. Current edits are unsaved.":"Selection changed. Preview again."); return;}
     const data=save?res.preview:res, board=el("results");
     board.replaceChildren();
@@ -564,11 +571,28 @@ async function submit(save) {
     }
     note(save?"Saved "+res.saved+"\n"+state.export_command:"Preview complete.");
   } catch (err) {note(err.message,true);}
-  finally {busy=false; el("save").disabled=el("preview").disabled=false;}
+  finally {busy=false; el("finish").disabled=el("save").disabled=el("preview").disabled=false;}
 }
 el("save").onclick=()=>submit(true); el("preview").onclick=()=>submit(false);
+el("finish").onclick=async ()=>{
+  if (busy) return;
+  if (revision>savedRevision && !confirmExit) {
+    confirmExit=true;
+    note("Unsaved changes in editor. Save first or click Done & close again to exit.");
+    return;
+  }
+  busy=true; el("workspace").inert=el("actions").inert=true;
+  try {
+    await api("/api/shutdown",{});
+    note("Picker closed. You can safely close this tab.\nNext export command (requires a saved selection):\n"+state.export_command);
+  } catch (err) {
+    busy=false; confirmExit=false; el("workspace").inert=el("actions").inert=false;
+    note(err.message,true);
+  }
+};
 async function init() {
   state=await api("/api/state"); config=state.selection;
+  if (state.saved) savedRevision=revision;
   el("capture").textContent=state.capture_id;
   for (const f of state.frames) el("frames").add(new Option((f.index+1)+" · "+f.stamp+(f.risk?.high?" · high risk":""),String(f.index)));
   const key=config.parts.length?"parts":"patches";

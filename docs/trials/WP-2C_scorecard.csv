@@ -1,0 +1,13 @@
+participant_id,order,scene_id,method,machine_wait_s,pick_or_prepare_s,authoring_edit_s,reimport_rebind_s,human_active_total_s,silent_misbindings,blocked_safely,gameplay_attachment_survived,exported_v2_voluntarily,notes
+P1,1,42445991,native,,,,,,,,,,
+P1,2,41069021,playlatch,,,,,,,,,,
+P1,3,42445991,playlatch,,,,,,,,,,
+P1,4,41069021,native,,,,,,,,,,
+P2,1,41069021,native,,,,,,,,,,
+P2,2,42445991,playlatch,,,,,,,,,,
+P2,3,41069021,playlatch,,,,,,,,,,
+P2,4,42445991,native,,,,,,,,,,
+P3,1,41069021,playlatch,,,,,,,,,,
+P3,2,42445991,native,,,,,,,,,,
+P3,3,41069021,native,,,,,,,,,,
+P3,4,42445991,playlatch,,,,,,,,,,
