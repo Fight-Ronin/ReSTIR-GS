@@ -8,13 +8,18 @@ Run these commands from the repository root with the project Python environment 
 
 ```sh
 raw=outputs/playlatch/route-trial/41069021/raw
-marks=playlatch/reference/arkit_41069021_selection.json
 work=$(mktemp -d)
+marks="$work/selection.json"
 python -m playlatch freeze "$raw" "$work/frozen"
 python -m playlatch score "$raw" "$work/frozen"
+python -m playlatch pick-room "$work/frozen" "$raw" "$marks" --capture-id 41069021
 python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
     --selection "$marks" --repair --overlay "$work/fit.jpg"
 ```
+
+`pick-room` opens the local editor and prints its URL. Browse fit frames, inspect depth gaps in pink, and use the high-risk frame labels to find views near risky review intervals. Add a part, click its outline, and draw any exclusions. Parts claim triangles in list order. For a planar patch, drag a box over the same surface in each contributing frame. **Preview** shows the fitted geometry over the source pixels. **Save selection.json** validates the marks and displays the export command. Press Ctrl-C in the terminal to end the session. Reopening the same selection file restores it for editing.
+
+The capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
 
 `freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Open the exported `room/project.godot` in Godot to walk the room. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
 

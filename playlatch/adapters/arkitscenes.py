@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import shutil
 import sys
 from zipfile import ZipFile
@@ -188,6 +189,51 @@ def _seed_material(staged, output, parts):
                 return MATERIAL_NOTE
 
 
+def _room_inputs(frozen):
+    with np.load(frozen / "mesh.npz") as data:
+        mesh = dict(data)
+    with np.load(frozen / "prediction.npz") as data:
+        route = {key: data[key] for key in ("world_to_cam", "size", "time", "k", "fit_stamps")}
+    return mesh, route
+
+
+def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1", port=0,
+         open_browser=True, serve=True):
+    """Run the editor, or return its bound server to a caller that manages its lifetime."""
+    import webbrowser
+    from playlatch.core.selection_picker import PickerServer, SelectionSession
+
+    frozen, raw_dir, output_selection = map(Path, (frozen, raw_dir, output_selection))
+    lock = verify_lock(frozen, raw_dir)
+    mesh, route = _room_inputs(frozen)
+    score_path = frozen / "score.json"
+    score = json.loads(score_path.read_text()) if score_path.is_file() else None
+    initial = None
+    if output_selection.is_file():
+        initial = normalize_legacy_selection(json.loads(output_selection.read_text()))
+    with ExitStack() as inputs:
+        raw = inputs.enter_context(CaptureReader(raw_dir))
+        default_id = raw_dir.name or raw_dir.resolve().name
+        session = SelectionSession(mesh, route, ARKitScenesSource(raw), capture_id or default_id,
+                                   output_selection, score=score, freeze=lock, initial_selection=initial)
+        command = shlex.join(["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir),
+                              str(output_selection.parent / "room"), "--selection", str(output_selection), "--repair"])
+        server = PickerServer((host, port), session, command)
+        server.resources.enter_context(inputs.pop_all())
+    if not serve:
+        return server
+    with server:
+        address, bound_port = server.server_address
+        url = f"http://{address}:{bound_port}/"
+        print(url, flush=True)
+        if open_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output)]
     if selection is not None:
@@ -199,10 +245,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
     path = TEMPLATE / "selection.json" if selection is None else Path(selection)
     marks = normalize_legacy_selection(json.loads(path.read_text()))
     lock = verify_lock(frozen, raw_dir)
-    with np.load(frozen / "mesh.npz") as data:
-        mesh = dict(data)
-    with np.load(frozen / "prediction.npz") as data:
-        route = {key: data[key] for key in ("world_to_cam", "size", "time", "k", "fit_stamps")}
+    mesh, route = _room_inputs(frozen)
     with CaptureReader(raw_dir) as raw:
         result = room_export.export(
             mesh, route, ARKitScenesSource(raw), marks, output, template=TEMPLATE, repair=repair,

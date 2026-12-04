@@ -37,6 +37,14 @@ def export_room(args):
     print(json.dumps(result, indent=2))
 
 
+def pick_room(args):
+    from playlatch.adapters.arkitscenes import pick
+
+    pick(args.frozen_dir, args.raw_dir, args.output_selection, capture_id=args.capture_id,
+         host=args.host, port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
 def add_transfer_arguments(parser):
     parser.add_argument("v2_glb", type=Path)
     parser.add_argument("selection", type=Path)
@@ -93,6 +101,16 @@ def main(argv=None):
     assess.add_argument("frozen_dir", type=Path)
     assess.add_argument("--ffmpeg", metavar="PATH", help="Report the static preview in place of the retired style video")
     assess.set_defaults(run=score)
+
+    picker = commands.add_parser("pick-room", help="Draw and preview fit-frame selections in a local browser")
+    picker.add_argument("frozen_dir", type=Path)
+    picker.add_argument("raw_dir", type=Path)
+    picker.add_argument("output_selection", type=Path)
+    picker.add_argument("--capture-id", help="Selection capture ID (default: raw directory name)")
+    picker.add_argument("--host", default="127.0.0.1")
+    picker.add_argument("--port", type=int, default=0, help="Listening port (default: auto-select)")
+    picker.add_argument("--no-browser", action="store_true", help="Print the URL without opening the browser")
+    picker.set_defaults(run=pick_room)
 
     room = commands.add_parser("export-room", help="Export a frozen room as a Godot project")
     room.add_argument("frozen_dir", type=Path)

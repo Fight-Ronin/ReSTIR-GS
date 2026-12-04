@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class CliTests(unittest.TestCase):
     def test_help_without_site_packages(self):
-        commands = ["smoke", "freeze", "score", "export-room", "check-room", "transfer-room", "revise-room"]
+        commands = ["smoke", "freeze", "score", "pick-room", "export-room", "check-room", "transfer-room", "revise-room"]
         for args in [[], *([name] for name in commands)]:
             with self.subTest(args=args):
                 run = subprocess.run(
@@ -45,6 +45,19 @@ class CliTests(unittest.TestCase):
         verify.assert_called_once_with(*paths, "godot", "ffmpeg")
         main(["check-room", *dirs, "--godot", "/tools/godot", "--ffmpeg", "/tools/ffmpeg"])
         verify.assert_called_with(*paths, "/tools/godot", "/tools/ffmpeg")
+
+    def test_pick_room(self):
+        pick = self.enterContext(patch("playlatch.adapters.arkitscenes.pick", autospec=True))
+        dirs = ["frozen", "raw", "selection.json"]
+        paths = list(map(Path, dirs))
+        self.assertEqual(main(["pick-room", *dirs]), 0)
+        pick.assert_called_once_with(*paths, capture_id=None, host="127.0.0.1", port=0, open_browser=True)
+        self.assertEqual(main(["pick-room", *dirs, "--capture-id", "studio", "--host", "localhost",
+                               "--port", "8123", "--no-browser"]), 0)
+        pick.assert_called_with(*paths, capture_id="studio", host="localhost", port=8123, open_browser=False)
+        with self.assertRaises(SystemExit) as failure, redirect_stderr(StringIO()):
+            main(["pick-room", *dirs, "--port", "invalid"])
+        self.assertEqual(failure.exception.code, 2)
 
     def test_score_reports_independent_ranking_goals(self):
         import json
