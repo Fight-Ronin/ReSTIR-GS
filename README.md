@@ -1,8 +1,22 @@
 # PlayLatch
 
-PlayLatch explores how to preserve artist edits and gameplay interactions when a scanned game asset is restyled or simplified. The approved radio A is the playable baseline for testing a change to its tuning assembly.
+PlayLatch turns registered RGB-D captures into editable Godot rooms. You can walk a recorded room, move a selected part with its collider, and carry a material or position edit onto revised geometry. A split asks for confirmation before either piece moves. A merge that includes the surrounding room blocks publication.
 
-Open `playlatch/godot/project.godot` in Godot 4.7.2 and press F5. Drag the left knob to change the volume and the right knob to switch stations. The Blender source, automated checks and reference views are described in the [radio guide](playlatch/README.md). The [prototype plan](docs/product_direction_plan.md) defines the asset changes and acceptance checks for version B.
+Start with the [room export and revision commands](playlatch/README.md) or the [Godot walkthrough](examples/arkit_room/README.md).
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| [playlatch/core](playlatch/core/) | Scene-independent reconstruction, room export and edit matching |
+| [playlatch/adapters](playlatch/adapters/) | Capture readers and dataset conventions |
+| [examples/arkit_room](examples/arkit_room/) | Godot room, collision, preview and confirmation templates |
+| [playlatch/reference](playlatch/reference/) | Fit selections for the example captures |
+| [playlatch/tests](playlatch/tests/README.md) | Environment setup and test suite |
+| [playlatch/checks](playlatch/checks/) | Godot package checks and Blender transfer benchmark |
+| [docs](docs/README.md) | Product direction, execution plan and measurements |
+
+Local captures and frozen results live under `outputs/playlatch/`. Local engine builds live under `outputs/tools/`. Git ignores both directories.
 
 ## ReSTIR-GS archive
 

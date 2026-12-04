@@ -1,0 +1,123 @@
+"""Exercise the module entry point without loading capture or rendering dependencies."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from playlatch.cli import main
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class CliTests(unittest.TestCase):
+    def test_help_without_site_packages(self):
+        commands = ["smoke", "freeze", "score", "export-room", "check-room", "transfer-room", "revise-room"]
+        for args in [[], *([name] for name in commands)]:
+            with self.subTest(args=args):
+                run = subprocess.run(
+                    [sys.executable, "-E", "-B", "-S", "-m", "playlatch", *args, "--help"],
+                    cwd=ROOT, capture_output=True, text=True,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                for name in args or commands:
+                    self.assertIn(name, run.stdout)
+
+    def test_route_commands(self):
+        freeze = self.enterContext(patch("playlatch.adapters.arkitscenes.freeze"))
+        score = self.enterContext(patch("playlatch.adapters.arkitscenes.score"))
+        main(["freeze", "raw", "frozen"])
+        freeze.assert_called_once_with(Path("raw"), Path("frozen"))
+        main(["score", "raw", "frozen"])
+        score.assert_called_once_with(Path("raw"), Path("frozen"), None)
+        main(["score", "raw", "frozen", "--ffmpeg", "/tools/ffmpeg"])
+        score.assert_called_with(Path("raw"), Path("frozen"), "/tools/ffmpeg")
+
+    def test_check_room(self):
+        verify = self.enterContext(patch("playlatch.checks.check_route_room.verify"))
+        dirs = ["frozen", "raw", "output"]
+        paths = [Path(name) for name in dirs]
+        main(["check-room", *dirs])
+        verify.assert_called_once_with(*paths, "godot", "ffmpeg")
+        main(["check-room", *dirs, "--godot", "/tools/godot", "--ffmpeg", "/tools/ffmpeg"])
+        verify.assert_called_with(*paths, "/tools/godot", "/tools/ffmpeg")
+
+    def test_score_reports_independent_ranking_goals(self):
+        import json
+        from tempfile import TemporaryDirectory
+
+        import numpy as np
+        from playlatch.adapters import arkitscenes
+        from playlatch.core.capture import ViewObservation
+        from playlatch.core.reconstruct import write_json
+
+        # All rays hit. Only the weakly supported second disagrees with the sensor.
+        bins = np.repeat([0, 1], 3)
+        state = (2 - bins[:, None, None]).astype("u1")
+        segments = [dict(second=i, frames=3, risk=i, hit_only_risk=0) for i in range(2)]
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_json(folder / "freeze.json", dict(raw={}, artifacts={}, segments=segments))
+            np.savez(folder / "prediction.npz", bins=bins, stamp=np.arange(len(bins)), time=bins,
+                     state=state, z_m=1. + bins[:, None, None])
+            frame = ViewObservation(0, (4, 4), np.eye(3), np.eye(4), np.zeros((4, 4, 3), "u1"), np.ones((4, 4)))
+            with (
+                patch.object(arkitscenes, "CaptureReader"),
+                patch.object(arkitscenes.ARKitScenesSource, "observation", return_value=frame),
+                redirect_stdout(StringIO()) as output,
+                redirect_stderr(StringIO()) as notice,
+            ):
+                main(["score", tmp, tmp, "--ffmpeg", "unused"])
+            self.assertIn("route-check.jpg", notice.getvalue())
+            self.assertTrue((folder / "route-check.jpg").is_file())
+            summary = json.loads(output.getvalue())
+            self.assertIsNone(summary["ranks"]["hit_only_risk"]["spearman"])
+            self.assertFalse(summary["hit_only_ranking_goal_met"])
+            self.assertFalse(summary["ranking_goal_met"])
+            self.assertTrue(summary["multiview_ranking_goal_met"])
+
+    def test_export_options(self):
+        export = self.enterContext(patch("playlatch.adapters.arkitscenes.export", autospec=True, return_value={"ok": True}))
+        args = ["export-room", "frozen", "raw", "project"]
+        paths = (Path("frozen"), Path("raw"), Path("project"))
+        with redirect_stdout(StringIO()) as output:
+            main(args)
+            export.assert_called_once_with(*paths, repair=False, selection=None, overlay=None)
+            self.assertEqual(output.getvalue(), '{\n  "ok": true\n}\n')
+            main([*args, "--repair", "--overlay", "fit.jpg"])
+            export.assert_called_with(*paths, repair=True, selection=None, overlay=Path("fit.jpg"))
+            main([*args, "--repair", "--selection", "marks.json"])
+            export.assert_called_with(*paths, repair=True, selection=Path("marks.json"), overlay=None)
+            main([*args, "--repair", "--selection", "marks.json", "--overlay", "fit.jpg"])
+        export.assert_called_with(*paths, repair=True, selection=Path("marks.json"), overlay=Path("fit.jpg"))
+
+    def test_revise_room(self):
+        from tempfile import TemporaryDirectory
+
+        revise = self.enterContext(patch("playlatch.adapters.arkitscenes.revise_room", autospec=True))
+        args = ["room", "revision.glb", "marks.json", "raw"]
+        paths = list(map(Path, args))
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            edits = Path(tmp) / "edits.json"
+            edits.write_text('{"Desk": {"translation_world_m": [1, 0, 0]}}')
+            revise.return_value = {"published": False}
+            self.assertEqual(main(["revise-room", *args]), 1)
+            revise.assert_called_once_with(*paths, None, allow_blocked=False)
+            self.assertIn('"published": false', output.getvalue())
+            revise.return_value = {"published": True}
+            self.assertEqual(main(["revise-room", *args, "--edits", str(edits), "--allow-blocked"]), 0)
+            revise.assert_called_with(*paths, {"Desk": {"translation_world_m": [1, 0, 0]}}, allow_blocked=True)
+
+    def test_smoke_inherits_environment_and_prefers_flags(self):
+        script = str(ROOT / "playlatch/checks/smoke_baseline.sh")
+        with patch.dict(os.environ, {"PYTHON": "env python", "GODOT": "env godot"}):
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 7)) as run:
+                self.assertEqual(main(["smoke"]), 7)
+                run.assert_called_once_with(["bash", script], env=os.environ.copy())
+                main(["smoke", "--python", "cli python", "--godot", "cli godot"])
+                expected = dict(os.environ, PYTHON="cli python", GODOT="cli godot")
+                run.assert_called_with(["bash", script], env=expected)

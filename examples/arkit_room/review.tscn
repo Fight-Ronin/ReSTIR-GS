@@ -1,0 +1,68 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="review.gd" id="review"]
+[ext_resource type="PackedScene" path="room.tscn" id="room"]
+
+[sub_resource type="CapsuleShape3D" id="capsule"]
+radius = 0.16
+height = 1.45
+
+[sub_resource type="Environment" id="light"]
+background_mode = 1
+background_color = Color(0.23, 0.27, 0.32, 1)
+ambient_light_source = 2
+ambient_light_color = Color(1, 1, 1, 1)
+ambient_light_energy = 0.78
+reflected_light_source = 1
+
+[node name="Review" type="Node3D"]
+script = ExtResource("review")
+
+[node name="Room" parent="." instance=ExtResource("room")]
+
+[node name="Environment" type="WorldEnvironment" parent="."]
+environment = SubResource("light")
+
+[node name="Light" type="DirectionalLight3D" parent="."]
+rotation_degrees = Vector3(-55, 35, 0)
+light_energy = 0.45
+
+[node name="Camera" type="Camera3D" parent="."]
+current = true
+
+[node name="Walker" type="CharacterBody3D" parent="."]
+collision_layer = 0
+
+[node name="Capsule" type="CollisionShape3D" parent="Walker"]
+position = Vector3(0, 0.725, 0)
+shape = SubResource("capsule")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Status" type="Label" parent="HUD"]
+offset_left = 10
+offset_top = 8
+mouse_filter = 2
+theme_override_constants/outline_size = 5
+theme_override_font_sizes/font_size = 15
+
+[node name="Crosshair" type="Label" parent="HUD"]
+visible = false
+anchor_left = 0.5
+anchor_top = 0.5
+anchor_right = 0.5
+anchor_bottom = 0.5
+grow_horizontal = 2
+grow_vertical = 2
+horizontal_alignment = 1
+vertical_alignment = 1
+text = "+"
+mouse_filter = 2
+theme_override_constants/outline_size = 4
+
+[node name="Target" type="Label" parent="HUD"]
+visible = false
+offset_left = 10
+offset_top = 32
+mouse_filter = 2
+theme_override_constants/outline_size = 5

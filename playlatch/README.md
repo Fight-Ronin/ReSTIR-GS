@@ -1,27 +1,62 @@
-# PlayLatch radio A
+# PlayLatch room pipeline
 
-This synthetic Blender 5.3.0 fixture runs in Godot 4.7.2. Open `godot/project.godot` and press F6 with `radio.tscn` open, or press F5. Drag the left knob horizontally to set gain. Drag the right knob to switch between two looping melodies. Watch the cream pointer move against the stationary red stripe.
+PlayLatch reconstructs a room from registered RGB-D observations, exports the selected geometry to a Godot project, and matches authored part edits to a revised GLB.
 
-From the repository root, use the installed Godot executable in place of `godot`.
+## Run a room
 
-```sh
-godot --headless --path playlatch/godot --import
-godot --headless --path playlatch/godot --script res://check_radio.gd
-godot --path playlatch/godot
-```
-
-Edit `authoring/radio_a.blend` and export glTF Binary to `godot/assets/radio_a.glb`. Include materials and skinning. The tuning knob and dial share one mesh with separate rigid bone weights. The texture contains the dial artwork. The level scene owns placement, input, collisions and audio.
-
-## Reference evidence
-
-The source images and edit locations in `reference/edits.json` identify the two controls and printed mark. Keep the held-out images and `heldout_truth.json` for evaluation only. Camera matrices in `cameras.json` are camera-to-radio with Y up and camera forward along negative Z. Use the corresponding camera intrinsics at 960 × 540. To render fresh images for comparison, run the following command from the repository root. It writes to `outputs/playlatch/views/`.
+Run these commands from the repository root with the project Python environment active. The `raw` directory must contain `lowres_wide.traj` and the original `lowres_wide.zip`, `lowres_wide_intrinsics.zip`, `lowres_depth.zip`, and `confidence.zip` archives. For a new freeze, install the reconstruction dependencies as well. [Environment setup](tests/README.md)
 
 ```sh
-godot --path playlatch/godot --script ../checks/capture_views.gd
+raw=outputs/playlatch/route-trial/41069021/raw
+marks=playlatch/reference/arkit_41069021_selection.json
+work=$(mktemp -d)
+python -m playlatch freeze "$raw" "$work/frozen"
+python -m playlatch score "$raw" "$work/frozen"
+python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
+    --selection "$marks" --repair --overlay "$work/fit.jpg"
 ```
 
-## Capture leads
+`freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Open the exported `room/project.godot` in Godot to walk the room. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
 
-The development radio is synthetic. A Philips photogrammetry model is a possible real radio. Its calibrated photographs, component visibility and compatible splat still need verification. [Philips radio scan](https://sketchfab.com/3d-models/radio-philips-retro-3d-scan-267f2d35e20b42098ec9baaa5e18caeb)
+To transfer an edit, supply the original and revised GLB paths and a JSON object keyed by selected part name. The resulting manifest records the recipient node indices, matching evidence, and any required confirmation.
 
-Two independent pilot assets and a first-time player are pending. NAVI offers posed photos and aligned scans for screening possible transfer tasks. [NAVI dataset](https://navidataset.github.io/)
+```sh
+python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
+    --v1-glb "$v1_glb" --edits "$edits_json" --output "$work/manifest.json"
+```
+
+## Publish a room revision
+
+```sh
+python -m playlatch revise-room "$work/room" "$v2_glb" "$marks" "$raw" --edits "$edits_json"
+```
+
+The edit file maps source selection names to changes. This example colors the tabletop cyan and moves it half a metre along the positive X axis.
+
+```json
+{"DiningTabletop": {"material_rgba": [0, 1, 1, 1], "translation_world_m": [0.5, 0, 0]}}
+```
+
+`material_path` accepts a Godot resource path or a path relative to the installed room. An RGBA edit adjusts a per-part copy of the finish. Omit `--edits` to replay the authored material override and translation for each selected part. Supplied fields take precedence over the corresponding authored values.
+
+The JSON result names the content-hashed transfer report and gives the publication decision. A blocked part leaves the active layout intact and returns exit status 1. Use `--allow-blocked` to inspect the revision in Godot with blocked edits suppressed. Press **C** in the preview to confirm pending split displacements. Reopening the same GLB restores the decision. A changed GLB requires a fresh confirmation. [Godot workflow](../examples/arkit_room/README.md)
+
+## Verification
+
+`python -m playlatch smoke` runs the full test suite. To render and compare the default 41069021 room before and after a material edit, run the following with Godot and FFmpeg on your path.
+
+```sh
+python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godot --ffmpeg ffmpeg
+```
+
+## Source layout
+
+| Path | Responsibility |
+| --- | --- |
+| `cli.py` | Arguments and dispatch for the public commands |
+| `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export and edit matching |
+| `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
+| `reference/` | Fit selections for captures 41069021 and 42445991 |
+| `../examples/arkit_room/` | Godot room templates used by the exporter |
+| `checks/` | Smoke runner, room review and Blender/Godot transfer benchmark |
+| `tests/` | CLI, core, adapter and Godot package tests |

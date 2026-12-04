@@ -1,0 +1,9 @@
+[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="generated/layout.tscn" id="layout"]
+[ext_resource type="Material" path="tabletop.tres" id="finish"]
+
+[node name="Room" instance=ExtResource("layout")]
+
+[node name="DiningTabletop" parent="RoomGeometry" index="1"]
+material_override = ExtResource("finish")

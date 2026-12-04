@@ -1,0 +1,129 @@
+"""Freeze and score a capture route, export a room, or verify a Godot project."""
+import argparse
+import json
+from pathlib import Path
+
+
+def smoke(args):
+    import os
+    import subprocess
+
+    env = os.environ.copy()
+    if args.python is not None:
+        env["PYTHON"] = args.python
+    if args.godot is not None:
+        env["GODOT"] = args.godot
+    script = Path(__file__).resolve().parent / "checks" / "smoke_baseline.sh"
+    return subprocess.run(["bash", str(script)], env=env).returncode
+
+
+def freeze(args):
+    from playlatch.adapters import arkitscenes
+
+    arkitscenes.freeze(args.raw_dir, args.frozen_dir)
+
+
+def score(args):
+    from playlatch.adapters import arkitscenes
+
+    arkitscenes.score(args.raw_dir, args.frozen_dir, args.ffmpeg)
+
+
+def export_room(args):
+    from playlatch.adapters.arkitscenes import export
+
+    result = export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
+                    selection=args.selection, overlay=args.overlay)
+    print(json.dumps(result, indent=2))
+
+
+def add_transfer_arguments(parser):
+    parser.add_argument("v2_glb", type=Path)
+    parser.add_argument("selection", type=Path)
+    parser.add_argument("raw_dir", type=Path)
+    parser.add_argument("--v1-glb", type=Path)
+    parser.add_argument("--edits", type=Path, help="JSON object keyed by source part name")
+    parser.add_argument("--output", type=Path, help="default: stdout")
+
+
+def transfer_room(args):
+    from playlatch.adapters.arkitscenes import match_room_glb
+
+    edits = json.loads(args.edits.read_text()) if args.edits else None
+    manifest = match_room_glb(args.v2_glb, args.selection, args.raw_dir, edits, v1_glb=args.v1_glb)
+    data = json.dumps(manifest, indent=2, allow_nan=False)
+    if args.output:
+        args.output.write_text(data + "\n")
+    else:
+        print(data)
+
+
+def revise_room(args):
+    from playlatch.adapters import arkitscenes
+
+    edits = json.loads(args.edits.read_text()) if args.edits else None
+    result = arkitscenes.revise_room(args.room_dir, args.v2_glb, args.selection, args.raw_dir, edits,
+                                    allow_blocked=args.allow_blocked)
+    print(json.dumps(result, indent=2))
+    return 0 if result["published"] else 1
+
+
+def check_room(args):
+    from playlatch.checks.check_route_room import verify
+
+    verify(args.frozen_dir, args.raw_dir, args.output_dir, args.godot, args.ffmpeg)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m playlatch", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    baseline = commands.add_parser("smoke", help="Run the test suite, including the Godot room package check")
+    baseline.add_argument("--python", metavar="PATH", help="Override PYTHON for the test suite")
+    baseline.add_argument("--godot", metavar="PATH", help="Override GODOT for the room package check")
+    baseline.set_defaults(run=smoke)
+
+    capture = commands.add_parser("freeze", help="Freeze a route and its predictions")
+    capture.add_argument("raw_dir", type=Path)
+    capture.add_argument("frozen_dir", type=Path)
+    capture.set_defaults(run=freeze)
+
+    assess = commands.add_parser("score", help="Score frozen predictions against the capture")
+    assess.add_argument("raw_dir", type=Path)
+    assess.add_argument("frozen_dir", type=Path)
+    assess.add_argument("--ffmpeg", metavar="PATH", help="Report the static preview in place of the retired style video")
+    assess.set_defaults(run=score)
+
+    room = commands.add_parser("export-room", help="Export a frozen room as a Godot project")
+    room.add_argument("frozen_dir", type=Path)
+    room.add_argument("raw_dir", type=Path)
+    room.add_argument("project_dir", type=Path)
+    room.add_argument("--repair", action="store_true", help="Include the selected planar patches")
+    room.add_argument("--selection", type=Path, metavar="PATH", help="Use this selection file")
+    room.add_argument("--overlay", type=Path, metavar="PATH",
+                      help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
+    room.set_defaults(run=export_room)
+
+    check = commands.add_parser("check-room", help="Verify a room through edit, reopen and re-export")
+    check.add_argument("frozen_dir", type=Path)
+    check.add_argument("raw_dir", type=Path)
+    check.add_argument("output_dir", type=Path)
+    check.add_argument("--godot", default="godot", metavar="PATH", help="Godot executable (default: godot)")
+    check.add_argument("--ffmpeg", default="ffmpeg", metavar="PATH", help="FFmpeg executable (default: ffmpeg)")
+    check.set_defaults(run=check_room)
+
+    transfer = commands.add_parser("transfer-room", help="Match room edits against a revised GLB")
+    add_transfer_arguments(transfer)
+    transfer.set_defaults(run=transfer_room)
+
+    revise = commands.add_parser("revise-room", help="Publish matched edits into an installed room")
+    revise.add_argument("room_dir", type=Path)
+    revise.add_argument("v2_glb", type=Path)
+    revise.add_argument("selection", type=Path)
+    revise.add_argument("raw_dir", type=Path)
+    revise.add_argument("--edits", type=Path, help="JSON object keyed by source part name")
+    revise.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
+    revise.set_defaults(run=revise_room)
+
+    args = parser.parse_args(argv)
+    return args.run(args)
