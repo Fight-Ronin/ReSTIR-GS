@@ -2,6 +2,7 @@
 import base64
 from contextlib import ExitStack, contextmanager
 import copy
+from dataclasses import replace
 from functools import partial
 from http.client import HTTPConnection
 from io import BytesIO
@@ -53,7 +54,7 @@ def http_picker(create_server):
             stack.callback(thread.join)
             stack.callback(server.shutdown)
 
-        def request(method, path, config=None):
+        def request(method, path, config=None, *, headers=None):
             client = HTTPConnection(*server.server_address, timeout=45)
             if not tcp:
                 client.sock, peer = socket.socketpair()
@@ -61,7 +62,7 @@ def http_picker(create_server):
                 server.process_request(peer, ("127.0.0.1", 0))
             try:
                 body = json.dumps(config).encode() if config is not None else None
-                client.request(method, path, body, {"Content-Type": "application/json"})
+                client.request(method, path, body, {"Content-Type": "application/json", **(headers or {})})
                 response = client.getresponse()
                 data = response.read()
                 if response.getheader("Content-Type") == "application/json":
@@ -103,6 +104,72 @@ class PickerTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.output = self.root / "selection.json"
         self.session, self.marks = fixture(self.output)
+
+    def test_wand_selects_front_faces(self):
+        # Replace the hidden duplicate panel with a wall covering the frame.
+        self.session.mesh["vertices"][-4:] = [[-2, -2, -3], [2, -2, -3], [2, 2, -3], [-2, 2, -3]]
+        view = self.session.source.observation(0)
+        with self.assertRaisesRegex(ValueError, "no valid depth"):
+            selection_picker.wand_outline(view, 0, 0)
+        for mode in ("object", "plane"):
+            with self.subTest(mode=mode):
+                result = self.session.wand_outline(np.float64(0), 48, 36, mode=mode)
+                self.assertEqual((result["pixels"], result["mode"]), (49**2, mode))
+                outline = room_export.polygon(result["outline"])
+                np.testing.assert_array_equal(room_export.selection_mask(view.depth_m.shape, dict(outline=outline, exclude=[])),
+                                              view.depth_m == 2)
+                mark = dict(name="RedCrate", fit_stamp=0, outline=result["outline"])
+                part, = self.session.preview_selection(dict(capture="studio", parts=[mark]))["parts"]
+                self.assertEqual(part["faces"], 4)
+                self.assertEqual(part["bounds"]["span"], [1.2, 1.2, 0])
+                self.assertEqual(part["bounds"]["min"][2], -2)
+
+    def test_wand_four_connected_and_sparse_depth(self):
+        view = self.session.source.observation(0)
+        z = np.zeros_like(view.depth_m)
+        z[:8, :8] = z[8:16, 8:16] = 2
+        for mode in ("object", "plane"):
+            result = selection_picker.wand_outline(replace(view, depth_m=z), np.uint32(0), np.uint32(0), mode=mode)
+            self.assertEqual(result["pixels"], 64)
+        z[:] = 0
+        z[5, 5] = 1
+        with self.assertRaisesRegex(ValueError, "Too few"):
+            selection_picker.wand_outline(replace(view, depth_m=z), 5, 5, mode="plane")
+        with self.assertRaisesRegex(ValueError, "polygon"):
+            selection_picker.wand_outline(replace(view, depth_m=z), 5, 5)
+
+    def test_wand_distinguishes_a_fold_within_plane_tolerance(self):
+        view = self.session.source.observation(0)
+        _, u = np.indices(view.depth_m.shape)
+        # One continuous sheet bends from Z=2 onto Z=2+0.75X. Both faces
+        # lie in the distance band, so only their normals distinguish them.
+        z = 2 / (1 - 0.75 * np.maximum(u - 48, 0) / view.k[0, 0])
+        z[u >= 70] = 0
+        view = replace(view, depth_m=z)
+        obj = selection_picker.wand_outline(view, 25, 30)
+        self.assertEqual(obj["pixels"], np.count_nonzero(z))
+        for x, other in ((25, 60), (60, 25)):
+            result = selection_picker.wand_outline(view, x, 30, mode="plane", depth_tol_m=1, normal_deg=12)
+            mask = room_export.selection_mask(z.shape, dict(outline=room_export.polygon(result["outline"]), exclude=[]))
+            self.assertTrue(mask[30, x])
+            self.assertFalse(mask[30, other])
+
+    def test_wand_http_validation(self):
+        _, request, _ = self.enterContext(http_picker(
+            lambda: selection_picker.PickerServer(("127.0.0.1", 0), self.session)))
+        payload = dict(stamp=0, x=48, y=36, mode="object")
+        for data, error in [([], "wand request"), ({}, "wand request"), (dict(payload, stamp=1.5), "fit stamp"),
+                            (dict(payload, stamp=[]), "fit stamp"), (dict(payload, x=96), "coordinates"),
+                            (dict(payload, y=-1), "coordinates"), (dict(payload, x=2.5), "coordinates"),
+                            (dict(payload, y=True), "coordinates"), (dict(payload, y=0), "no valid depth"),
+                            (dict(payload, mode="invalid"), "mode")]:
+            with self.subTest(data=data):
+                status, body = request("POST", "/api/wand", data)
+                self.assertEqual(status, 400)
+                self.assertIn(error, body["error"])
+        for headers, status in [({"Origin": "http://elsewhere.test"}, 403), ({"Content-Type": "text/plain"}, 400)]:
+            self.assertEqual(request("POST", "/api/wand", payload, headers=headers)[0], status)
+        self.assertFalse(self.output.exists())
 
     def test_http_round_trip(self):
         def create():
@@ -205,6 +272,31 @@ class PickerTests(unittest.TestCase):
 
 
 class FrozenPickerTests(unittest.TestCase):
+    def check_wand(self, request, session, mark, mode, x, y):
+        stamp, name = mark["fit_stamp"], mark["name"]
+        status, result = request("POST", "/api/wand", dict(stamp=stamp, x=x, y=y, mode=mode))
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["mode"], mode)
+        # Feed only the generated outline into preview. Compare actual triangle
+        # membership with the independently authored polygon, holes and filter.
+        generated = dict(name=name, fit_stamp=stamp, outline=result["outline"])
+        status, preview = request("POST", "/api/preview", dict(capture=session.capture_id, parts=[generated]))
+        self.assertEqual(status, 200, preview.get("error"))
+        part, = preview["parts"]
+        frame = room_export.fit_frame(session.source, stamp, session.allowed)
+        reference_mark = copy.deepcopy(mark)
+        room_export.normalize_part(reference_mark)
+        room_export.normalize_part(generated)
+        reference = room_export.selected_faces(session.mesh, frame, reference_mark)
+        selected = room_export.selected_faces(session.mesh, frame, generated)
+        common = np.count_nonzero(reference & selected)
+        self.assertEqual(part["faces"], selected.sum())
+        self.assertGreater(common, 0.60 * reference.sum())
+        self.assertGreater(common, 0.60 * part["faces"])
+        self.assertLess(part["faces"], len(selected) * 0.05)
+        print(f"{name} {mode} ({x},{y}): {result['pixels']} pixels, {len(result['outline'])} vertices, "
+              f"{part['faces']} preview faces, {common}/{reference.sum()} reference faces", flush=True)
+
     def check_room(self, capture, expected):
         base = ROOT / "outputs/playlatch"
         route = base / "route-trial" / capture
@@ -226,12 +318,17 @@ class FrozenPickerTests(unittest.TestCase):
             def create():
                 return arkitscenes.pick(frozen, raw, selection, capture_id=capture, open_browser=False, serve=False)
 
-            with http_picker(create) as (_, request, transport):
+            with http_picker(create) as (server, request, transport):
                 status, state = request("GET", "/api/state")
                 self.assertEqual(status, 200)
                 self.assertEqual(state["capture_id"], capture)
                 self.assertTrue(any(f["risk"] and f["risk"]["high"] for f in state["frames"]))
                 self.assertEqual([p["name"] for p in state["selection"]["parts"]], list(expected))
+                clicks = {"DiningTabletop": ("plane", 100, 105), "DiningTable": ("plane", 50, 111),
+                          "WickerBasket": ("object", 150, 110)}
+                for mark in config["parts"]:
+                    with self.subTest(wand=mark["name"]):
+                        self.check_wand(request, server.session, mark, *clicks[mark["name"]])
                 status, preview = request("POST", "/api/preview", config)
                 self.assertEqual(status, 200, preview.get("error"))
                 self.assertEqual({p["name"]: p["faces"] for p in preview["parts"]}, expected)

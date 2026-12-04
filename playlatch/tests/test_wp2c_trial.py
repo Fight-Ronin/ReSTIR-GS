@@ -27,9 +27,9 @@ from playlatch.tests.test_core_scene_agnostic import make_revision
 from playlatch.tests.test_pick_room import fixture
 
 
-class PickerExitTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node"), "Node.js needed to exercise browser click handlers")
-    def test_unsaved_confirmation_and_inflight_save(self):
+@unittest.skipUnless(shutil.which("node"), "Node.js needed to exercise browser click handlers")
+class PickerBrowserTests(unittest.TestCase):
+    def run_browser(self, checks, mode=""):
         script = HTML.split("<script>")[1].split("</script>")[0]
         # Exercise the page's own handlers. Only the DOM and network are stand-ins.
         browser = r"""
@@ -37,7 +37,9 @@ const assert = require("node:assert/strict");
 const elements = new Map();
 const document = {getElementById(id) {
   if (!elements.has(id)) elements.set(id, {
-    classList:{toggle(){}}, getContext(){return {clearRect(){}}}, replaceChildren(){},
+    classList:{toggle(){}}, getContext(){return {clearRect(){},drawImage(){},beginPath(){},moveTo(){},
+      lineTo(){},closePath(){},stroke(){},fillRect(){}}}, replaceChildren(){},
+    getBoundingClientRect(){return {left:0,top:0,width:20,height:20}},
     add(){}, append(){}, dataset:{}, children:[]
   });
   return elements.get(id);
@@ -45,11 +47,18 @@ const document = {getElementById(id) {
 const Option = class {}, Image = class {};
 const calls = [];
 let releaseSave;
+let wandReply = {outline:[[1,1],[9,1],[5,9]], pixels:42};
+let wandBody;
 async function fetch(path, options) {
   calls.push([path,options.method]);
   let data;
   if (path==="/api/state") data = {selection:{parts:[],patches:[]},frames:[
-    {index:0, stamp:0, time_s:0, size:[1,1], depth_valid_fraction:1}],export_command:"export-room next"};
+    {index:0, stamp:0, time_s:0, size:[10,10], depth_valid_fraction:1},
+    {index:1, stamp:7, time_s:1, size:[10,10], depth_valid_fraction:1}],export_command:"export-room next"};
+  if (path==="/api/wand") {
+    wandBody=JSON.parse(options.body);
+    return {ok:!wandReply.error,json:async()=>structuredClone(wandReply)};
+  }
   if (path==="/api/save") {
     await new Promise(resolve=>{releaseSave=resolve});
     data={saved:"selection.json",preview:{parts:[],patches:[]}};
@@ -57,6 +66,9 @@ async function fetch(path, options) {
   return {ok:true,json:async()=>data};
 }
 """
+        subprocess.run(["node", "-e", browser + script + checks, mode], check=True, timeout=8)
+
+    def test_unsaved_confirmation_and_inflight_save(self):
         checks = r"""
 (async()=>{
   await new Promise(setImmediate);
@@ -89,8 +101,41 @@ async function fetch(path, options) {
 """
         for mode in ("save", "discard"):
             with self.subTest(mode=mode):
-                subprocess.run(["node", "-e", browser + script + checks, mode], check=True, timeout=8)
+                self.run_browser(checks, mode)
 
+    def test_wand_clicks_and_manual_editing(self):
+        self.run_browser(r"""
+(async()=>{
+  await new Promise(setImmediate);
+  el("newPart").onclick();
+  const m=mark(), tool=el("clickTool");
+  const click=(shiftKey=false)=>canvas.onpointerdown({isPrimary:true,button:0,clientX:10,clientY:12,shiftKey});
+  tool.value="draw"; showFrame(1); photo={};
+  await click(true);
+  assert.deepEqual(wandBody,{stamp:7,x:5,y:6,mode:"object"});
+  assert.equal(m.fit_stamp,7); assert.deepEqual(m.outline,wandReply.outline);
+  el("undo").onclick(); await click();
+  assert.deepEqual(m.outline,[[1,1],[9,1],[5,6]]);
+  tool.value="plane"; await click();
+  assert.equal(wandBody.mode,"plane"); assert.deepEqual(m.outline,wandReply.outline);
+  el("ring").onchange({target:{value:"new"}}); await click(true);
+  assert.deepEqual(m.exclude,[[[5,6]]]);
+  el("ring").onchange({target:{value:"outline"}});
+  const count=calls.length;
+  showFrame(0); photo={}; await click();
+  assert.equal(calls.length,count); assert.equal(m.fit_stamp,7);
+  el("clearRing").onclick(); await click();
+  assert.equal(calls.length,count); // An exclusion still pins the part's frame.
+  el("newPart").onclick(); showFrame(1); photo={};
+  wandReply={error:"Clicked pixel has no valid depth"};
+  await click();
+  assert.equal(mark().fit_stamp,0); assert.deepEqual(mark().outline,[]);
+  assert.match(el("message").textContent,/no valid depth/); assert.equal(el("workspace").inert,false);
+})().catch(err=>{console.error(err);process.exitCode=1});
+""")
+
+
+class PickerExitTests(unittest.TestCase):
     def test_close_returns_json_and_stops_serving(self):
         with ExitStack() as stack:
             session, _ = fixture(Path(stack.enter_context(TemporaryDirectory())) / "selection.json")
@@ -231,6 +276,13 @@ class TrialWorkspaceTests(unittest.TestCase):
         with redirect_stdout(StringIO()) as log:
             trial.prepare(self.output, data=self.temp / "absent", verify=True)
         self.assertEqual(log.getvalue().count("Structure only"), 2)
+        runtime = self.output / "runtime/playlatch"
+        for name in ("requirements.txt", "requirements-repair.txt"):
+            self.assertEqual((runtime / name).read_bytes(), (trial.ROOT / "playlatch" / name).read_bytes())
+        protocol = (self.output / "WP-2C_protocol.md").read_text()
+        self.assertEqual([line for line in protocol.splitlines() if line.startswith("python -m pip install")],
+                         ["python -m pip install -r playlatch/requirements-repair.txt",
+                          "python -m pip install -r runtime/playlatch/requirements-repair.txt"])
         for folder, capture, part in trial.SCENES:
             scene = self.output / folder
             self.assertIn("Structure only", (scene / "README.md").read_text())

@@ -13,11 +13,7 @@ venv_dir="${TMPDIR:-$HOME/.cache}/playlatch-repair-venv"
 PYTHON="$venv_dir/bin/python" bash playlatch/checks/smoke_baseline.sh
 ```
 
-For the CLI `freeze` command, also install its mesh extraction and simplification dependencies.
-
-```sh
-"$venv_dir/bin/python" -m pip install scikit-image==0.26.0 fast-simplification==0.2.0
-```
+The repair requirements include the mesh extraction and simplification dependencies used by `freeze`.
 
 The smoke runner discovers every test under `playlatch/tests`. It uses `PYTHON`, the active virtual environment, or the setup path above. The Godot integration test reads the local 41069021 capture and its frozen route, exports into a temporary directory, and checks headless import, collision, walking, relocation and re-export. It uses `GODOT` if set, then the bundled executable in `outputs/tools/`, then `godot` on the path. If Godot or the capture is unavailable, unittest reports the skip reason. An invalid explicit `GODOT` path fails the test.
 

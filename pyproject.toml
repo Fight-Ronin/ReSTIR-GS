@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "playlatch"
+version = "0.1.0"
+description = "Author and revise editable Godot rooms from registered RGB-D captures."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3",
+    "opencv-python-headless>=4.8,<6",
+    "trimesh==5.2.2",
+    "Pillow>=10",
+    "scipy>=1.10,<2",
+]
+
+[project.optional-dependencies]
+repair = ["pycolmap>=4.2,<5", "scikit-image==0.26.0", "fast-simplification==0.2.0"]
+
+[project.scripts]
+playlatch = "playlatch.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["playlatch", "playlatch.adapters", "playlatch.core", "playlatch.checks", "playlatch.tests",
+           "examples.arkit_room", "docs"]
+
+[tool.setuptools.package-data]
+playlatch = ["requirements*.txt", "reference/*.json", "README.md"]
+"playlatch.checks" = ["*.gd", "*.sh"]
+"playlatch.tests" = ["README.md"]
+"examples.arkit_room" = ["*.in", "*.gd", "*.tscn", "*.tres", "*.json", "README.md"]
+docs = ["*.md", "baselines/*.md", "tasks/*_handoff.md", "trials/*.md", "trials/*.csv"]

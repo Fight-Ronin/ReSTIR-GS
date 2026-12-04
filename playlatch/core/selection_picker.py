@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 from . import room_export
-from .capture import CaptureSource
+from .capture import CaptureSource, ViewObservation
 
 
 def _png(image):
@@ -30,6 +30,96 @@ def _encoded(image):
 
 def _clean(marks):
     return json.loads(json.dumps(marks, default=lambda array: array.tolist(), allow_nan=False))
+
+
+def _object_component(points, valid, k, x, y, depth_tol_m):
+    def linked(a, b, focal):
+        local_z = np.minimum(a[..., 2], b[..., 2])
+        # At close range even a small metric gap can span several pixels'
+        # worth of surface. Limit each step to 2.5 local pixel spacings.
+        limit = np.minimum(np.maximum(depth_tol_m, 0.03 * local_z), 2.5 * local_z / focal)
+        delta = a - b
+        return np.einsum("...i,...i->...", delta, delta) <= limit**2
+
+    h, w = valid.shape
+    # Pixels occupy even coordinates. Only accepted horizontal/vertical bonds
+    # can join them, including when all four corners of a cell are valid.
+    grid = np.zeros((2*h-1, 2*w-1), np.uint8)
+    grid[::2, ::2] = valid
+    grid[::2, 1::2] = valid[:, :-1] & valid[:, 1:] & linked(points[:, :-1], points[:, 1:], k[0, 0])
+    grid[1::2, ::2] = valid[:-1] & valid[1:] & linked(points[:-1], points[1:], k[1, 1])
+    _, labels = cv2.connectedComponents(grid, connectivity=4)
+    pixels = labels[::2, ::2]
+    return pixels == pixels[y, x]
+
+
+def _plane_component(points, valid, x, y, depth_tol_m, normal_deg):
+    seed = points[y, x]
+    window = np.s_[max(y-3, 0):y+4, max(x-3, 0):x+4]
+    near = points[window]
+    samples = near[valid[window] & (abs(near[..., 2] - seed[2]) <= max(depth_tol_m, 0.03 * seed[2]))]
+    if len(samples) < 3:
+        raise ValueError("Too few nearby depth samples to estimate a plane")
+    origin = samples.mean(axis=0)
+    _, spread, axes = np.linalg.svd(samples - origin, full_matrices=False)
+    if spread[1] <= 1e-6 * spread[0]:
+        raise ValueError("Nearby depth samples must span a surface to estimate a plane")
+    normal = axes[-1]
+    slab = valid & (abs((points - origin) @ normal) <= depth_tol_m)
+
+    # Estimate tangents over a 5x5 neighborhood. Subtracting each center
+    # cancels the contribution from missing neighbors and image boundaries.
+    weights = slab.astype(np.float32)
+    supported = points * weights[..., None]
+
+    def tangent(dx, dy):
+        options = dict(ksize=5, borderType=cv2.BORDER_CONSTANT)
+        gradient = cv2.Sobel(supported, -1, dx, dy, **options)
+        weight_gradient = cv2.Sobel(weights, -1, dx, dy, **options)
+        return gradient - points * weight_gradient[..., None]
+
+    normals = np.cross(tangent(1, 0), tangent(0, 1))
+    lengths = np.linalg.norm(normals, axis=2)
+    aligned = abs(normals @ normal) >= lengths * np.cos(np.deg2rad(normal_deg))
+    candidates = slab & (lengths > 0) & aligned
+    if not candidates[y, x]:
+        raise ValueError("Clicked depth has no consistent local plane")
+    _, labels = cv2.connectedComponents(candidates.astype(np.uint8), connectivity=4)
+    return labels == labels[y, x]
+
+
+def wand_outline(view: ViewObservation, x: int, y: int, *, mode="object", depth_tol_m=0.05,
+                 normal_deg=28.0) -> dict:
+    """Trace the outer boundary of a seed-connected metric surface in this view."""
+    if mode not in ("object", "plane"):
+        raise ValueError("Expected wand mode 'object' or 'plane'")
+    w, h = view.size
+    for coord, size in ((x, w), (y, h)):
+        if isinstance(coord, bool) or not isinstance(coord, (int, np.integer)) or not 0 <= coord < size:
+            raise ValueError("Expected integer pixel coordinates inside the fit frame")
+    x, y = int(x), int(y)
+    depth = view.depth_m
+    valid = np.isfinite(depth) & (depth > 0)
+    if not valid[y, x]:
+        raise ValueError("Clicked pixel has no valid depth")
+    if not np.isfinite(depth_tol_m) or depth_tol_m <= 0 or not 0 <= normal_deg <= 90:
+        raise ValueError("Expected positive depth tolerance and a normal angle between 0 and 90 degrees")
+
+    v, u = np.indices((h, w), dtype=np.float32)
+    z = np.where(valid, depth, 0).astype(np.float32)
+    points = np.stack(((u - view.k[0, 2]) * z / view.k[0, 0],
+                       (v - view.k[1, 2]) * z / view.k[1, 1], z), axis=-1).astype(np.float32)
+    if mode == "object":
+        mask = _object_component(points, valid, view.k, x, y, depth_tol_m)
+    else:
+        mask = _plane_component(points, valid, x, y, depth_tol_m, normal_deg)
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contour = max(contours, key=cv2.contourArea)
+    outline = cv2.approxPolyDP(contour, 0.006 * cv2.arcLength(contour, True), True)
+    if cv2.contourArea(outline) == 0 or cv2.pointPolygonTest(outline, (x, y), False) < 0:
+        outline = contour
+    outline = room_export.polygon(outline.reshape(-1, 2))
+    return dict(outline=outline.tolist(), pixels=int(mask.sum()), mode=mode)
 
 
 def _patch_preview(source, allowed, mark):
@@ -155,6 +245,12 @@ class SelectionSession:
             rgb[~(depth > 0)] = (236, 76, 152)
         return _png(Image.fromarray(rgb))
 
+    def wand_outline(self, stamp, x, y, *, mode="object"):
+        if (isinstance(stamp, bool) or not isinstance(stamp, (float, int, np.floating, np.integer))
+                or stamp not in self.allowed):
+            raise ValueError("Expected a registered fit stamp")
+        return wand_outline(self.source.observation(stamp), x, y, mode=mode)
+
     def preview_selection(self, config):
         marks = self._normalize(config)
         for mark in marks["parts"]:
@@ -255,7 +351,7 @@ class PickerHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
 
     def do_POST(self):
-        if self.path not in ("/api/preview", "/api/save", "/api/shutdown"):
+        if self.path not in ("/api/preview", "/api/save", "/api/wand", "/api/shutdown"):
             return self._json(404, {"error": "Unknown endpoint"})
         origin = self.headers.get("Origin")
         if origin and origin != "http://" + self.headers.get("Host", ""):
@@ -273,7 +369,14 @@ class PickerHandler(BaseHTTPRequestHandler):
                 raise ValueError("Expected a selection JSON body of at most 8 MiB")
             config = json.loads(self.rfile.read(length))
             session = self.server.session
-            result = session.save_selection(config) if self.path == "/api/save" else session.preview_selection(config)
+            if self.path == "/api/wand":
+                if not isinstance(config, dict) or not {"stamp", "x", "y"} <= config.keys():
+                    raise ValueError("Expected a wand request with stamp, x and y")
+                result = session.wand_outline(config["stamp"], config["x"], config["y"], mode=config.get("mode", "object"))
+            elif self.path == "/api/save":
+                result = session.save_selection(config)
+            else:
+                result = session.preview_selection(config)
             self._json(200, result)
         except (ValueError, OverflowError, RecursionError) as exc:
             self._json(400, {"error": str(exc)})
@@ -323,6 +426,9 @@ figure{margin:1rem 0;padding-top:1rem;border-top:1px solid #394649}figure img{di
 <div class="line"><button id="up">Move up</button><button id="down">Move down</button><button id="remove">Delete</button></div>
 <div id="editor" hidden><label class="line">Name <input type="text" id="name"></label>
 <div class="fields" id="partFields"><label>Draw <select id="ring"></select></label>
+<label>Click tool <select id="clickTool"><option value="draw">Draw vertices</option>
+<option value="object">Wand · connected 3D object</option>
+<option value="plane">Wand · planar surface</option></select></label>
 <div class="line"><button id="undo">Undo point</button><button id="clearRing">Clear polygon</button></div>
 <label>World normal <select id="normal"><option value="">Any</option><option value="0">X axis</option>
 <option value="1">Y axis</option><option value="2">Z axis</option><option value="custom" hidden>Custom axis</option></select></label>
@@ -417,8 +523,15 @@ function editor() {
     el("normal").value=filter ? (axis<0?"custom":String(axis)) : "";
     el("cutoff").value=filter?.min_abs_dot ?? .8; el("cutoff").disabled=!filter;
     el("editable").checked=m.editable_material;
-    el("help").textContent=m.fit_stamp===stamp ? "Click vertices around the outline. Each exclusion cuts a hole in it."
-      : "This part belongs to fit "+m.fit_stamp+". Select it in the list to return to that frame.";
+    el("clickTool").disabled=ring!=="outline";
+    if (m.fit_stamp!==stamp && (hasVertices(m) || ring!=="outline"))
+      el("help").textContent="This part belongs to fit "+m.fit_stamp+". Select it in the list to return to that frame.";
+    else if (m.fit_stamp!==stamp)
+      el("help").textContent="Use a wand or Shift+Click to start this empty part on the current frame.";
+    else if (ring!=="outline")
+      el("help").textContent="Click vertices around the area to exclude.";
+    else
+      el("help").textContent="Click to draw vertices or use a wand to replace the outline. While drawing, Shift+Click uses the object wand.";
   } else {
     const regions=el("regions"); regions.replaceChildren(new Option("Choose a marked frame",""));
     m.fit_stamps.forEach(t=>regions.add(new Option(String(t),String(t))));
@@ -500,7 +613,8 @@ for (const key of ["min_rgb","max_rgb"]) el(key).oninput=e=>{
   if (e.target.value==="") delete mark()[key]; else mark()[key]=e.target.valueAsNumber;
   changed();
 };
-el("ring").onchange=e=>{ring=e.target.value;};
+el("ring").onchange=e=>{ring=e.target.value; editor();};
+function hasVertices(m) {return m.outline.length>0 || m.exclude.some(hole=>hole.length>0);}
 function points() {return ring==="outline"?mark().outline:mark().exclude[Number(ring)];}
 function trimRing(clear) {
   const poly=points();
@@ -520,11 +634,25 @@ function pixel(e) {
   return [[e.clientX-r.left,r.width,canvas.width],[e.clientY-r.top,r.height,canvas.height]]
     .map(([p,scale,size])=>Math.max(0,Math.min(size-1,Math.floor(p*size/scale))));
 }
-canvas.onpointerdown=e=>{
+canvas.onpointerdown=async e=>{
   const m=mark();
   if (!m || !photo || !e.isPrimary || e.button!==0) return;
   const p=pixel(e), stamp=frame().stamp;
   if (group==="parts") {
+    const tool=el("clickTool").value;
+    if (ring==="outline" && (tool!=="draw" || e.shiftKey)) {
+      if (busy || (m.fit_stamp!==stamp && hasVertices(m))) return;
+      busy=true; el("workspace").inert=el("actions").inert=true;
+      note("Finding the clicked surface…");
+      try {
+        const res=await api("/api/wand",{stamp,x:p[0],y:p[1],mode:tool==="draw"?"object":tool});
+        m.fit_stamp=stamp; m.outline=res.outline;
+        changed(); editor(); draw();
+        note("Selected "+res.pixels+" depth pixels. Preview to check the mesh faces.");
+      } catch (err) {note(err.message,true);}
+      finally {busy=false; el("workspace").inert=el("actions").inert=false;}
+      return;
+    }
     if (m.fit_stamp!==stamp) return;
     if (ring==="new") {ring=String(m.exclude.length); m.exclude.push([]);}
     points().push(p);

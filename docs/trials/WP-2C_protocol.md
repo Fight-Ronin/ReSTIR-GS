@@ -10,7 +10,6 @@ Use the same workstation, capture data, software versions and task instructions 
 python3.13 -m venv /tmp/wp2c-venv
 . /tmp/wp2c-venv/bin/activate
 python -m pip install -r playlatch/requirements-repair.txt
-python -m pip install scikit-image==0.26.0 fast-simplification==0.2.0
 python -m pip check
 python -c 'import cv2, trimesh, pycolmap, skimage, fast_simplification; from importlib.metadata import version; print(version("scikit-image"), version("fast-simplification"))'
 blender --version
@@ -27,7 +26,6 @@ Use Blender 5.3.0 and Godot 4.7.2. If they are app bundles, run their executable
 python3.13 -m venv /tmp/wp2c-participant
 . /tmp/wp2c-participant/bin/activate
 python -m pip install -r runtime/playlatch/requirements-repair.txt
-python -m pip install scikit-image==0.26.0 fast-simplification==0.2.0
 export PYTHONPATH="$PWD/runtime${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 python -m playlatch pick-room --help
@@ -54,7 +52,7 @@ Each scene/method cell has three observations. Alternate scenes and give a break
 **Scene B · 41069021.** Separate `DiningTabletop` (view 401.471) and fill the observed screen gap with a visual-only plane (`ObservedScreen`, views 340.563–342.162). Apply the same movement, finish and trigger to the tabletop. Save two independent Blender revisions from v1. For the normal revision split the tabletop as in A. For the adversarial revision join the tabletop and `RoomShell` with the tabletop active so the joined mesh keeps the tabletop identity. Leave the screen patch separate. Test the merge **first on v1**, then test the normal split on a fresh copy of the same authored v1.
 
 1. **Native Blender + Godot.** Import `native_input.glb` into Blender. Select and separate the target faces by hand. In B fit a plane over the gap and leave it without a collider. Create a fresh Godot project and export a working `native_v1.glb` into it. In Godot create an inherited scene from this GLB or instance it with editable children in a new scene. Use this as the native room for the authoring and replay steps. Keep a saved v1 project copy. Reimport each revised GLB at the same working asset path in a disposable project copy. Inspect the first result, then repair node paths, materials, collisions and signals by hand as needed. Record any warning and whether v1 stayed active automatically.
-2. **PlayLatch.** In the working scene directory set `id=42445991` for A or `id=41069021` for B. Launch the picker with a fresh filename. Outline each part, exclude foreground occluders, and for B box the same observed screen plane in multiple fit frames and mark it visual-only. Preview the fitted geometry, save, and choose **Done & close**. Use the following commands for the measured export. The prebuilt `room_playlatch/` is available to the moderator as a reference.
+2. **PlayLatch.** In the working scene directory set `id=42445991` for A or `id=41069021` for B. Launch the picker with a fresh filename. For each part, draw the outline or choose a wand under **Click tool** and click inside the surface. Use the planar wand for a tabletop. Preview the selected faces and add exclusions for foreground occluders. For B, box the same observed screen plane in multiple fit frames and mark it visual-only. Preview the fitted geometry, save, and choose **Done & close**. Use the following commands for the measured export. The prebuilt `room_playlatch/` is available to the moderator as a reference.
 
    ```sh
    python -m playlatch pick-room first raw participant_selection.json --capture-id "$id"

@@ -145,6 +145,8 @@ def prepare_scene(scene, capture, part, data, blender, verify):
             status = "Both v1 projects and Blender revisions ready."
     (scene / "README.md").write_text(
         f"# Capture {capture}\n\n{status}\n\n"
+        "From the kit root, activate the trial environment and run "
+        "`python -m pip install -r runtime/playlatch/requirements-repair.txt`.\n\n"
         f"Target `{part}`. Follow the [trial protocol](../WP-2C_protocol.md) for the assigned method. "
         "Use a fresh copy per run. Begin manual segmentation with `native_input.glb`. "
         "The two projects contain identical reference v1 geometry for rehearsal. "
