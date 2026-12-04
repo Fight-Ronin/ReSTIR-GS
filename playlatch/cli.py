@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
+from playlatch.adapters import get_adapter
+
 
 def smoke(args):
     import os
@@ -18,30 +20,22 @@ def smoke(args):
 
 
 def freeze(args):
-    from playlatch.adapters import arkitscenes
-
-    arkitscenes.freeze(args.raw_dir, args.frozen_dir)
+    args.adapter.freeze(args.raw_dir, args.frozen_dir)
 
 
 def score(args):
-    from playlatch.adapters import arkitscenes
-
-    arkitscenes.score(args.raw_dir, args.frozen_dir, args.ffmpeg)
+    args.adapter.score(args.raw_dir, args.frozen_dir, args.ffmpeg)
 
 
 def export_room(args):
-    from playlatch.adapters.arkitscenes import export
-
-    result = export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
-                    selection=args.selection, overlay=args.overlay)
+    result = args.adapter.export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
+                                 selection=args.selection, overlay=args.overlay)
     print(json.dumps(result, indent=2))
 
 
 def pick_room(args):
-    from playlatch.adapters.arkitscenes import pick
-
-    pick(args.frozen_dir, args.raw_dir, args.output_selection, capture_id=args.capture_id,
-         host=args.host, port=args.port, open_browser=not args.no_browser)
+    args.adapter.pick(args.frozen_dir, args.raw_dir, args.output_selection, capture_id=args.capture_id,
+                      host=args.host, port=args.port, open_browser=not args.no_browser)
     return 0
 
 
@@ -55,10 +49,8 @@ def add_transfer_arguments(parser):
 
 
 def transfer_room(args):
-    from playlatch.adapters.arkitscenes import match_room_glb
-
     edits = json.loads(args.edits.read_text()) if args.edits else None
-    manifest = match_room_glb(args.v2_glb, args.selection, args.raw_dir, edits, v1_glb=args.v1_glb)
+    manifest = args.adapter.match_room_glb(args.v2_glb, args.selection, args.raw_dir, edits, v1_glb=args.v1_glb)
     data = json.dumps(manifest, indent=2, allow_nan=False)
     if args.output:
         args.output.write_text(data + "\n")
@@ -67,11 +59,9 @@ def transfer_room(args):
 
 
 def revise_room(args):
-    from playlatch.adapters import arkitscenes
-
     edits = json.loads(args.edits.read_text()) if args.edits else None
-    result = arkitscenes.revise_room(args.room_dir, args.v2_glb, args.selection, args.raw_dir, edits,
-                                    allow_blocked=args.allow_blocked)
+    result = args.adapter.revise_room(args.room_dir, args.v2_glb, args.selection, args.raw_dir, edits,
+                                     allow_blocked=args.allow_blocked)
     print(json.dumps(result, indent=2))
     return 0 if result["published"] else 1
 
@@ -143,5 +133,14 @@ def main(argv=None):
     revise.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
     revise.set_defaults(run=revise_room)
 
+    for command in (capture, assess, picker, room, transfer, revise):
+        command.add_argument("--format", choices=("auto", "arkit", "tum"), default="auto",
+                             help="Raw capture format (default: detect from input)")
+
     args = parser.parse_args(argv)
+    if hasattr(args, "format"):
+        try:
+            args.adapter = get_adapter(args.format, args.raw_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args.run(args)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.raw = Path(self.enterContext(TemporaryDirectory()))
+        (self.raw / "lowres_wide.zip").touch()
+
     def test_help_without_site_packages(self):
         commands = ["smoke", "freeze", "score", "pick-room", "export-room", "check-room", "transfer-room", "revise-room"]
         for args in [[], *([name] for name in commands)]:
@@ -30,12 +35,39 @@ class CliTests(unittest.TestCase):
     def test_route_commands(self):
         freeze = self.enterContext(patch("playlatch.adapters.arkitscenes.freeze"))
         score = self.enterContext(patch("playlatch.adapters.arkitscenes.score"))
-        main(["freeze", "raw", "frozen"])
-        freeze.assert_called_once_with(Path("raw"), Path("frozen"))
-        main(["score", "raw", "frozen"])
-        score.assert_called_once_with(Path("raw"), Path("frozen"), None)
-        main(["score", "raw", "frozen", "--ffmpeg", "/tools/ffmpeg"])
-        score.assert_called_with(Path("raw"), Path("frozen"), "/tools/ffmpeg")
+        main(["freeze", str(self.raw), "frozen"])
+        freeze.assert_called_once_with(self.raw, Path("frozen"))
+        main(["score", str(self.raw), "frozen"])
+        score.assert_called_once_with(self.raw, Path("frozen"), None)
+        main(["score", str(self.raw), "frozen", "--ffmpeg", "/tools/ffmpeg"])
+        score.assert_called_with(self.raw, Path("frozen"), "/tools/ffmpeg")
+
+    def test_tum_format_routing(self):
+        from playlatch.adapters import tum_rgbd
+
+        tum = self.raw / "sequence"
+        tum.mkdir()
+        (tum / "rgb.txt").touch()
+        for fmt, raw in (("tum", str(self.raw)), ("auto", str(tum))):
+            for command, function, args in (
+                ("freeze", "freeze", [raw, "frozen"]),
+                ("score", "score", [raw, "frozen"]),
+                ("pick-room", "pick", ["frozen", raw, "marks"]),
+                ("export-room", "export", ["frozen", raw, "room"]),
+                ("transfer-room", "match_room_glb", ["v2", "marks", raw]),
+                ("revise-room", "revise_room", ["room", "v2", "marks", raw]),
+            ):
+                with self.subTest(fmt=fmt, command=command), redirect_stdout(StringIO()):
+                    with patch.object(tum_rgbd, function, autospec=True, return_value={"published": True}) as call:
+                        main([command, *args, "--format", fmt])
+                    call.assert_called_once()
+                    self.assertEqual(call.call_args.args[:len(args)], tuple(map(Path, args)))
+
+    def test_unknown_auto_format(self):
+        with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as failure:
+            main(["freeze", str(self.raw / "missing"), "frozen"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("Cannot detect capture format", err.getvalue())
 
     def test_check_room(self):
         verify = self.enterContext(patch("playlatch.checks.check_route_room.verify"))
@@ -48,7 +80,7 @@ class CliTests(unittest.TestCase):
 
     def test_pick_room(self):
         pick = self.enterContext(patch("playlatch.adapters.arkitscenes.pick", autospec=True))
-        dirs = ["frozen", "raw", "selection.json"]
+        dirs = ["frozen", str(self.raw), "selection.json"]
         paths = list(map(Path, dirs))
         self.assertEqual(main(["pick-room", *dirs]), 0)
         pick.assert_called_once_with(*paths, capture_id=None, host="127.0.0.1", port=0, open_browser=True)
@@ -61,7 +93,6 @@ class CliTests(unittest.TestCase):
 
     def test_score_reports_independent_ranking_goals(self):
         import json
-        from tempfile import TemporaryDirectory
 
         import numpy as np
         from playlatch.adapters import arkitscenes
@@ -74,6 +105,7 @@ class CliTests(unittest.TestCase):
         segments = [dict(second=i, frames=3, risk=i, hit_only_risk=0) for i in range(2)]
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
+            (folder / "lowres_wide.zip").touch()
             write_json(folder / "freeze.json", dict(raw={}, artifacts={}, segments=segments))
             np.savez(folder / "prediction.npz", bins=bins, stamp=np.arange(len(bins)), time=bins,
                      state=state, z_m=1. + bins[:, None, None])
@@ -95,8 +127,8 @@ class CliTests(unittest.TestCase):
 
     def test_export_options(self):
         export = self.enterContext(patch("playlatch.adapters.arkitscenes.export", autospec=True, return_value={"ok": True}))
-        args = ["export-room", "frozen", "raw", "project"]
-        paths = (Path("frozen"), Path("raw"), Path("project"))
+        args = ["export-room", "frozen", str(self.raw), "project"]
+        paths = (Path("frozen"), self.raw, Path("project"))
         with redirect_stdout(StringIO()) as output:
             main(args)
             export.assert_called_once_with(*paths, repair=False, selection=None, overlay=None)
@@ -109,10 +141,8 @@ class CliTests(unittest.TestCase):
         export.assert_called_with(*paths, repair=True, selection=Path("marks.json"), overlay=Path("fit.jpg"))
 
     def test_revise_room(self):
-        from tempfile import TemporaryDirectory
-
         revise = self.enterContext(patch("playlatch.adapters.arkitscenes.revise_room", autospec=True))
-        args = ["room", "revision.glb", "marks.json", "raw"]
+        args = ["room", "revision.glb", "marks.json", str(self.raw)]
         paths = list(map(Path, args))
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
             edits = Path(tmp) / "edits.json"

@@ -5,6 +5,7 @@ extends Node3D
 var _hash: String
 var _pending := {}
 var _alerts := PackedStringArray()
+var _imported_meshes: Array[MeshInstance3D] = []
 
 
 func pending_confirmations() -> Array:
@@ -12,7 +13,12 @@ func pending_confirmations() -> Array:
 
 
 func diagnostics() -> PackedStringArray:
-    return _alerts.duplicate()
+    var messages := _alerts.duplicate()
+    for part_name in _pending:
+        var count: int = _pending[part_name].attachment_count
+        if count > 0:
+            messages.append("%s · %d pending attachment(s)" % [part_name, count])
+    return messages
 
 
 func _read_records() -> Variant:
@@ -33,7 +39,9 @@ func _move(group: Dictionary) -> void:
     # A mesh may parent another mesh. Preserve every other mesh's world position
     # and compute all destinations before moving any parent.
     var destinations := {}
-    for mesh: MeshInstance3D in $Geometry.find_children("*", "MeshInstance3D", true, false):
+    for mesh in _imported_meshes:
+        if not is_instance_valid(mesh) or not $Geometry.is_ancestor_of(mesh):
+            continue
         destinations[mesh] = mesh.global_position
         if mesh in group.nodes:
             destinations[mesh] += group.delta
@@ -66,6 +74,11 @@ func confirm_part(part_name: String) -> bool:
             DirAccess.remove_absolute(temporary)
             return false
     _move(group)
+    for node in group.suspended:
+        if is_instance_valid(node):
+            for property in group.suspended[node]:
+                node.set(property, group.suspended[node][property])
+            node.remove_meta("playlatch_pending")
     _pending.erase(part_name)
     return true
 
@@ -90,10 +103,67 @@ func _mesh_at(entry: Dictionary) -> MeshInstance3D:
     return mesh
 
 
+func _suspend(node: Node, flag: StringName, saved: Dictionary) -> void:
+    var state := {"process_mode": node.process_mode}
+    if node is Area3D:
+        state.monitoring = node.monitoring
+        state.monitorable = node.monitorable
+        node.monitoring = false
+        node.monitorable = false
+    elif node is CollisionShape3D:
+        state.disabled = node.disabled
+        node.disabled = true
+    node.process_mode = Node.PROCESS_MODE_DISABLED
+    node.set_meta(flag, true)
+    saved[node] = state
+    for child in node.get_children():
+        _suspend(child, flag, saved)
+
+
+func _hold(anchor: MeshInstance3D, part_name: String, reason: String) -> void:
+    var count := anchor.get_child_count() if anchor != null else 0
+    if count == 0:
+        _alerts.append("%s · %s" % [part_name, reason])
+        return
+    var container := get_node_or_null("BlockedAttachments")
+    if container == null:
+        container = Node3D.new()
+        container.name = "BlockedAttachments"
+        add_child(container)
+    for child in anchor.get_children():
+        _suspend(child, &"playlatch_blocked", {})
+        anchor.remove_child(child)
+        container.add_child(child, true)
+    _alerts.append("%s · blocked · held %d attachment(s) (%s)" % [part_name, count, reason])
+
+
+func _attach(anchor: MeshInstance3D, targets: Array[MeshInstance3D], group: Dictionary, pending: bool) -> void:
+    # Remove the authored translation from the coordinate frame. _move applies it once.
+    var rest := Transform3D(anchor.global_basis, anchor.get_parent_node_3d().global_position)
+    for child in anchor.get_children():
+        var target := targets[0]
+        if pending:
+            _suspend(child, &"playlatch_pending", group.suspended)
+        anchor.remove_child(child)
+        if targets.size() > 1 and child is Node3D:
+            var pose: Transform3D = rest * child.transform
+            if not child.position.is_zero_approx():
+                var nearest := INF
+                for piece in targets:
+                    var center := piece.to_global(piece.get_aabb().get_center())
+                    var distance := center.distance_squared_to(pose.origin)
+                    if distance < nearest:
+                        nearest = distance
+                        target = piece
+            child.transform = target.global_transform.affine_inverse() * pose
+        target.add_child(child, true)
+
+
 func _apply(part: Dictionary, indexed: Dictionary, records: Array) -> void:
     var decision: Dictionary = part.source_backed
+    var anchor := $RoomGeometry.get_node_or_null(NodePath(part.reference_node)) as MeshInstance3D
     if decision.blocked:
-        _alerts.append("%s · %s" % [part.name, decision.status])
+        _hold(anchor, part.name, decision.status)
         for metric in decision.metrics:
             if metric.inside_px > 0 and indexed.has(int(metric.node)):
                 indexed[int(metric.node)].set_meta("playlatch_blocked", true)
@@ -101,7 +171,6 @@ func _apply(part: Dictionary, indexed: Dictionary, records: Array) -> void:
     var targets: Array[MeshInstance3D] = []
     for id in decision.recipients:
         targets.append(indexed[int(id)])
-    var anchor := $RoomGeometry.get_node_or_null(NodePath(part.reference_node)) as MeshInstance3D
     if anchor == null:
         _alerts.append("%s · authored edit path unavailable" % part.name)
         return
@@ -117,14 +186,14 @@ func _apply(part: Dictionary, indexed: Dictionary, records: Array) -> void:
             path = get_script().resource_path.get_base_dir().get_base_dir().path_join(path)
         finish = load(path) as Material
         if finish == null:
-            _alerts.append("%s · material unavailable" % part.name)
+            _hold(anchor, part.name, "material unavailable")
             return
     if edit.has("material_rgba"):
         var color: Array = edit.material_rgba
         if finish == null:
             finish = StandardMaterial3D.new()
         if not finish is BaseMaterial3D:
-            _alerts.append("%s · material does not support albedo" % part.name)
+            _hold(anchor, part.name, "material does not support albedo")
             return
         finish = finish.duplicate()
         finish.albedo_color = Color(color[0], color[1], color[2], color[3])
@@ -132,8 +201,11 @@ func _apply(part: Dictionary, indexed: Dictionary, records: Array) -> void:
     for node in targets:
         if finish:
             node.material_override = finish
-    var group := {"part": part, "nodes": targets, "delta": delta}
-    if decision.status == "matched_split" and not _record(part) in records:
+    var group := {"part": part, "nodes": targets, "delta": delta,
+        "attachment_count": anchor.get_child_count(), "suspended": {}}
+    var pending: bool = decision.status == "matched_split" and not _record(part) in records
+    _attach(anchor, targets, group, pending)
+    if pending:
         _pending[part.name] = group
         for node in targets:
             node.set_meta("playlatch_pending", true)
@@ -166,6 +238,7 @@ func _ready() -> void:
             _alerts.append("Imported mesh path mismatch · %s" % entry.name)
             return
         indexed[int(entry.index)] = node
+    _imported_meshes.assign($Geometry.find_children("*", "MeshInstance3D", true, false))
     for part in manifest.parts:
         _apply(part, indexed, records)
     $RoomGeometry.free()

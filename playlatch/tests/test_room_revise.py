@@ -19,6 +19,37 @@ TRIAL = ROOT / "outputs/playlatch/route-trial/41069021"
 MARKS = ROOT / "playlatch/reference/arkit_41069021_selection.json"
 PART = "DiningTabletop"
 
+ATTACHMENTS = '''
+[node name="Trigger" type="Area3D" parent="RoomGeometry/DiningTabletop"]
+position = Vector3(-2.85, 0.12, -0.38)
+rotation = Vector3(0, 0.4, 0)
+collision_layer = 2
+collision_mask = 2
+
+[node name="Shape" type="CollisionShape3D" parent="RoomGeometry/DiningTabletop/Trigger"]
+shape = SubResource("sphere")
+
+[node name="Spare" type="CollisionShape3D" parent="RoomGeometry/DiningTabletop/Trigger"]
+shape = SubResource("sphere")
+disabled = true
+
+[node name="Pickup" type="Marker3D" parent="RoomGeometry/DiningTabletop"]
+position = Vector3(-2.12, 0.12, -0.38)
+process_mode = 3
+script = ExtResource("listener")
+points = 17
+
+[connection signal="area_entered" from="RoomGeometry/DiningTabletop/Trigger" to="RoomGeometry/DiningTabletop/Pickup" method="on_entered"]
+'''
+
+LISTENER = '''extends Marker3D
+@export var points := 1
+var score := 0
+
+func on_entered(_visitor: Area3D):
+    score += points
+'''
+
 
 class PublishTests(unittest.TestCase):
     def setUp(self):
@@ -105,8 +136,42 @@ class PublishTests(unittest.TestCase):
 # Compare the live player with an independent instance of the *imported* GLB.
 # A node's Godot name here is an observation, never a manifest lookup.
 PROBE = r'''extends SceneTree
+var trigger: Area3D
+var pickup
+var authored_basis: Basis
+
 func _initialize():
     call_deferred("run")
+
+func sample_attachments(room):
+    # These references predate Room._ready(). Exercise the authored connection
+    # through a real physics overlap on a layer isolated from the room colliders.
+    var visitor := Area3D.new()
+    visitor.collision_layer = 2
+    visitor.collision_mask = 0
+    var shape := CollisionShape3D.new()
+    shape.shape = SphereShape3D.new()
+    visitor.add_child(shape)
+    visitor.position = trigger.global_position
+    var score_before: int = pickup.score
+    root.add_child(visitor)
+    for i in 5:
+        await physics_frame
+    visitor.free()
+    var nodes := {}
+    for node in [trigger, pickup, trigger.get_node("Shape"), trigger.get_node("Spare")]:
+        var pos: Vector3 = node.global_position
+        nodes[str(node.name)] = {"parent": str(room.get_path_to(node.get_parent())),
+            "pos": [pos.x, pos.y, pos.z], "process": node.process_mode,
+            "pending": node.has_meta("playlatch_pending") and node.get_meta("playlatch_pending"),
+            "blocked": node.has_meta("playlatch_blocked") and node.get_meta("playlatch_blocked"),
+            "has_pending": node.has_meta("playlatch_pending")}
+    return {"nodes": nodes, "score_delta": pickup.score - score_before,
+        "monitoring": trigger.monitoring, "monitorable": trigger.monitorable,
+        "disabled": trigger.get_node("Shape").disabled, "spare_disabled": trigger.get_node("Spare").disabled,
+        "connected": trigger.area_entered.is_connected(pickup.on_entered),
+        "basis_preserved": trigger.global_basis.is_equal_approx(authored_basis),
+        "placeholder_freed": not room.has_node("RoomGeometry")}
 
 func sample(review, original):
     var room = review.get_node("Room")
@@ -116,6 +181,8 @@ func sample(review, original):
     result.warnings = Array(room.diagnostics()) if revised else []
     result.store = ProjectSettings.globalize_path(room.repair_store_path) if revised else ""
     var geometry = room.get_node("Geometry/Revision") if revised else room
+    if trigger != null:
+        result.attachments = await sample_attachments(room)
     for mesh in geometry.find_children("*", "MeshInstance3D", true, false):
         var path = geometry.get_path_to(mesh)
         var pristine = original.get_node(path)
@@ -149,12 +216,17 @@ func sample(review, original):
 func run():
     var args = OS.get_cmdline_user_args()
     var review = load("res://review.tscn").instantiate()
+    var anchor = review.get_node("Room/RoomGeometry/DiningTabletop")
+    trigger = anchor.get_node_or_null("Trigger")
+    if trigger != null:
+        pickup = anchor.get_node("Pickup")
+        authored_basis = trigger.basis
     root.add_child(review)
     var original = load("res://generated/" + args[0]).instantiate()
     root.add_child(original)
     await physics_frame
     await physics_frame
-    var result = {"before": sample(review, original)}
+    var result = {"before": await sample(review, original)}
     if args.size() > 1:
         var key := InputEventKey.new()
         key.keycode = KEY_P
@@ -166,7 +238,7 @@ func run():
         review._unhandled_input(key)
         await physics_frame
         await physics_frame
-        result.after = sample(review, original)
+        result.after = await sample(review, original)
     print("OBSERVED ", JSON.stringify(result))
     quit()
 '''
@@ -247,6 +319,98 @@ class GodotRevisionTests(unittest.TestCase):
             self.assertEqual(node["physics"], name != "ObservedScreen")
             if target and external:
                 self.assertEqual(node["finish"], "res://tabletop.tres")
+
+    def install_attachments(self):
+        wrapper = self.room / "room.tscn"
+        listener = self.room / "listener.gd"
+        listener.write_text(LISTENER)
+        resources = ('[ext_resource type="Script" path="listener.gd" id="listener"]\n\n'
+                     '[sub_resource type="SphereShape3D" id="sphere"]\nradius = 0.1\n\n')
+        wrapper.write_text(wrapper.read_text().replace('[node name="Room"', resources + '[node name="Room"', 1)
+                           + ATTACHMENTS)
+        self.authored.update({path: path.read_bytes() for path in (wrapper, listener)})
+
+    def assert_attachments(self, state, shift, status="active"):
+        seen = state["attachments"]
+        active = status == "active"
+        self.assertTrue(seen["placeholder_freed"])
+        self.assertTrue(seen["connected"])
+        self.assertTrue(seen["basis_preserved"])
+        self.assertEqual(seen["score_delta"], 17 if active else 0)
+        self.assertEqual((seen["monitoring"], seen["monitorable"]), (active, active))
+        self.assertEqual(seen["disabled"], not active)
+        self.assertTrue(seen["spare_disabled"])
+        nodes = seen["nodes"]
+        for name, node in nodes.items():
+            self.assertEqual(node["has_pending"], status == "pending")
+            self.assertEqual(node["pending"], status == "pending")
+            self.assertEqual(node["blocked"], status == "blocked")
+            self.assertEqual(node["process"], (3 if name == "Pickup" else 0) if active else 4)
+        for name, x in (("Trigger", -2.85), ("Pickup", -2.12)):
+            np.testing.assert_allclose(nodes[name]["pos"], [x + shift, .12, -.38], atol=1.e-5)
+        return [nodes[name]["parent"] for name in ("Trigger", "Pickup")]
+
+    def test_renamed_gameplay_nodes_keep_transform_and_live_signal(self):
+        self.install_attachments()
+        result = self.revise("R", edits={PART: {"translation_world_m": [.5, 0, 0]}})
+        self.engine("--import")
+        state = self.observe(result["glb"])["before"]
+        parents = self.assert_attachments(state, .5)
+        self.assertEqual(parents[0], parents[1])
+        self.assertTrue(parents[0].startswith("Geometry/Revision/"))
+        self.assertEqual(Path(parents[0]).name, PART + "_renamed")
+
+    def test_split_gameplay_nodes_obey_saved_confirmation(self):
+        self.install_attachments()
+        result = self.revise("D")
+        self.engine("--import")
+        data = self.observe(result["glb"], "confirm")
+        before, after = data["before"], data["after"]
+        self.assertIn("2 pending attachment(s)", before["hud"])
+        self.assertNotIn("pending attachment", after["hud"])
+        parents = self.assert_attachments(before, 0, "pending")
+        # Blender separates the low-X half into the new mesh. The listener
+        # and trigger sit at opposite ends and must land on different pieces.
+        self.assertEqual([Path(p).name for p in parents], [PART + "_001", PART])
+        self.assertEqual(self.assert_attachments(after, .625), parents)
+        for republish in (False, True):
+            if republish:
+                self.assertEqual(self.revise("D"), result)
+                self.engine("--import")
+            state = self.observe(result["glb"])["before"]
+            self.assertEqual(self.assert_attachments(state, .625), parents)
+
+        doc, binary = glb.load_glb(self.work / "D.glb")
+        doc["asset"]["generator"] += " gameplay revision"
+        glb.save_glb(self.work / "D-gameplay.glb", doc, binary)
+        new = self.revise("D-gameplay")
+        self.assertNotEqual(result["v2_sha256"], new["v2_sha256"])
+        self.engine("--import")
+        data = self.observe(new["glb"], "confirm")
+        self.assertEqual(self.assert_attachments(data["before"], 0, "pending"), parents)
+        self.assertEqual(self.assert_attachments(data["after"], .625), parents)
+
+    def test_audit_merge_quarantines_gameplay_nodes(self):
+        self.install_attachments()
+        result = self.revise("M", allow_blocked=True)
+        self.engine("--import")
+        state = self.observe(result["glb"], "confirm")["after"]
+        self.assertEqual(self.assert_attachments(state, 0, "blocked"), ["BlockedAttachments"] * 2)
+        self.assertIn(f"{PART} · blocked · held 2 attachment(s) (rejected_overscope)", state["warnings"])
+        self.assertIn("held 2 attachment(s)", state["hud"])
+        self.assert_meshes(state, "M", 0)
+
+    def test_unresolved_audit_holds_attachments_without_a_recipient(self):
+        self.install_attachments()
+        doc, binary = glb.load_glb(self.base / "generated" / self.asset)
+        root, = doc["scenes"][doc["scene"]]["nodes"]
+        doc["nodes"][root]["translation"] = [100, 0, 0]
+        glb.save_glb(self.work / "unresolved.glb", doc, binary)
+        result = self.revise("unresolved", allow_blocked=True)
+        self.engine("--import")
+        state = self.observe(result["glb"])["before"]
+        self.assertEqual(self.assert_attachments(state, 0, "blocked"), ["BlockedAttachments"] * 2)
+        self.assertIn(f"{PART} · blocked · held 2 attachment(s) (unresolved)", state["warnings"])
 
     def test_renamed_replays_color_and_move_on_cold_open(self):
         (self.room / "satin.tres").write_text((self.room / "tabletop.tres").read_text().replace("1.0", "0.35"))

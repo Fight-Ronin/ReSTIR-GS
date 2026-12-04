@@ -4,7 +4,7 @@ PlayLatch reconstructs a room from registered RGB-D observations, exports the se
 
 ## Run a room
 
-Run these commands from the repository root with the project Python environment active. The `raw` directory must contain `lowres_wide.traj` and the original `lowres_wide.zip`, `lowres_wide_intrinsics.zip`, `lowres_depth.zip`, and `confidence.zip` archives. For a new freeze, install the reconstruction dependencies as well. [Environment setup](tests/README.md)
+Run these commands from the repository root with the project Python environment active. For ARKitScenes, the `raw` directory must contain `lowres_wide.traj` and the original `lowres_wide.zip`, `lowres_wide_intrinsics.zip`, `lowres_depth.zip`, and `confidence.zip` archives. For a new freeze, install the reconstruction dependencies as well. [Environment setup](tests/README.md)
 
 ```sh
 raw=outputs/playlatch/route-trial/41069021/raw
@@ -19,7 +19,7 @@ python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
 
 `pick-room` opens the local editor and prints its URL. Browse fit frames, inspect depth gaps in pink, and use the high-risk frame labels to find views near risky review intervals. Add a part, click its outline, and draw any exclusions. Parts claim triangles in list order. For a planar patch, drag a box over the same surface in each contributing frame. **Preview** shows the fitted geometry over the source pixels. **Save selection.json** validates the marks and displays the export command. Press Ctrl-C in the terminal to end the session. Reopening the same selection file restores it for editing.
 
-The capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
+For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
 
 `freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Open the exported `room/project.godot` in Godot to walk the room. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
 
@@ -29,6 +29,23 @@ To transfer an edit, supply the original and revised GLB paths and a JSON object
 python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
     --v1-glb "$v1_glb" --edits "$edits_json" --output "$work/manifest.json"
 ```
+
+## TUM RGB-D input
+
+`freeze`, `score`, `pick-room`, `export-room`, `transfer-room` and `revise-room` accept `--format auto|arkit|tum` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+
+```sh
+raw=outputs/playlatch/freiburg1-room/source/room.tgz
+work=$(mktemp -d)
+python -m playlatch freeze "$raw" "$work/frozen" --format tum
+python -m playlatch score "$raw" "$work/frozen" --format tum
+python -m playlatch pick-room "$work/frozen" "$raw" "$work/selection.json"
+python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "$work/selection.json"
+```
+
+Each RGB exposure uses the nearest depth image and ground-truth pose within 20 ms. Depth PNGs store unsigned 16-bit values at 5,000 units per metre, with zero for missing measurements. Sequence and archive names identify Freiburg 1, 2 and 3 calibration. Other names use the ROS pinhole default scaled to the image size. [TUM RGB camera calibration](https://cvg.cit.tum.de/_media/teaching/ss2023/mvg2023/material/chapter04_camera_calibration.pdf#page=13)
+
+To override calibration, place `intrinsics.json` beside the indices. It accepts a 3×3 `k` or `fx`, `fy`, `cx`, `cy` in pixels, optional image `width` and `height`, OpenCV `dist` coefficients, `depth_scale` in metres per unit, and a rigid 4×4 `capture_to_gltf` matrix. RGB and depth share a square-pixel output grid. Rectification uses bilinear sampling for RGB and nearest-neighbor sampling for depth. By default capture coordinates `(x, y, z)` become glTF `(x, z, -y)`. Exporting without a selection produces a room shell.
 
 ## Publish a room revision
 
@@ -61,6 +78,7 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | `cli.py` | Arguments and dispatch for the public commands |
 | `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export and edit matching |
 | `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
+| `adapters/tum_rgbd.py` | TUM directory and archive reader, timestamp registration, rectification and room commands |
 | `reference/` | Fit selections for captures 41069021 and 42445991 |
 | `../examples/arkit_room/` | Godot room templates used by the exporter |
 | `checks/` | Smoke runner, room review and Blender/Godot transfer benchmark |

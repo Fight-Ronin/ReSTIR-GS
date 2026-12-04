@@ -55,7 +55,8 @@ func update_status() -> void:
         if not pending.is_empty():
             $HUD/Status.text += "   ·   C confirm split: " + ", ".join(pending)
         for warning in $Room.diagnostics():
-            $HUD/Status.text += "   ·   " + warning
+            $HUD/Status.text += "\n" + warning
+        $HUD/Target.position.y = $HUD/Status.position.y + $HUD/Status.get_minimum_size().y + 4
 
 
 func start_walk() -> void:
