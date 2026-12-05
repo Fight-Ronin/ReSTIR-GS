@@ -32,8 +32,11 @@ def score(args):
 
 
 def export_room(args):
+    texture_options = {}
+    if args.textured or args.texture_size != 2048:
+        texture_options.update(textured=args.textured, texture_size=args.texture_size)
     result = args.adapter.export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
-                                 selection=args.selection, overlay=args.overlay)
+                                 selection=args.selection, overlay=args.overlay, **texture_options)
     print(json.dumps(result, indent=2))
 
 
@@ -111,17 +114,27 @@ def upgrade_room_cmd(args):
             raise SystemExit(f"upgrade-room: expected --candidate PART=PATH.glb, got {spec!r}")
         part_name, path_str = spec.split("=", 1)
         extra.setdefault(part_name, []).append(Path(path_str))
-    result = args.adapter.upgrade_room(
-        args.v1_glb, args.selection, args.raw_dir, args.output_glb,
+    kwargs = dict(
         part_names=args.parts, heal_floor=args.heal_floor,
         extra_candidates=extra or None, overlay=args.overlay,
     )
+    if args.diagnose is not None:
+        kwargs["diagnose_dir"] = args.diagnose
+    result = args.adapter.upgrade_room(args.v1_glb, args.selection, args.raw_dir, args.output_glb, **kwargs)
     data = json.dumps(result, indent=2, allow_nan=False)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(data + "\n")
     print(data)
     return 0 if result["upgraded_parts"] else 1
+
+
+def brief_part_cmd(args):
+    result = args.adapter.brief_part(
+        args.v1_glb, args.selection, args.raw_dir, args.output_dir, part_names=args.parts,
+    )
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
 
 
 def check_room(args):
@@ -167,6 +180,8 @@ def main(argv=None):
     room.add_argument("raw_dir", type=Path)
     room.add_argument("project_dir", type=Path)
     room.add_argument("--repair", action="store_true", help="Include the selected planar patches")
+    room.add_argument("--textured", action="store_true", help="Bake calibrated RGB views into an embedded texture")
+    room.add_argument("--texture-size", type=int, default=2048, metavar="PIXELS", help="Square atlas size (default: 2048)")
     room.add_argument("--selection", type=Path, metavar="PATH", help="Use this selection file")
     room.add_argument("--overlay", type=Path, metavar="PATH",
                       help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
@@ -212,14 +227,26 @@ def main(argv=None):
                          help="Add walkable floor patches beneath floor-standing upgraded parts")
     upgrade.add_argument("--overlay", type=Path, metavar="PATH",
                          help="Save a multi-view depth/free-space verification overlay PNG")
+    upgrade.add_argument("--diagnose", type=Path, metavar="DIR",
+                         help="Save per-candidate red/green diagnostic strips and 3D violation centroids (even when rejected)")
     upgrade.add_argument("--report", type=Path, metavar="PATH", help="Write candidate scores and verification JSON")
     upgrade.set_defaults(run=upgrade_room_cmd)
 
-    for command in (capture, assess, picker, room, transfer, revise, upgrade):
+    brief = commands.add_parser("brief-part", help="Export 3D metric briefs and multi-view contact sheets for agentic modeling")
+    brief.add_argument("v1_glb", type=Path)
+    brief.add_argument("selection", type=Path)
+    brief.add_argument("raw_dir", type=Path)
+    brief.add_argument("output_dir", type=Path)
+    brief.add_argument("--parts", nargs="+", metavar="NAME", help="Only brief these selected parts")
+    brief.set_defaults(run=brief_part_cmd)
+
+    for command in (capture, assess, picker, room, transfer, revise, upgrade, brief):
         command.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto",
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
+    if args.command == "export-room" and args.texture_size < 64:
+        room.error("--texture-size must be at least 64")
     if args.command == "freeze" and args.smooth < 0:
         capture.error("--smooth must be nonnegative")
     if hasattr(args, "format"):

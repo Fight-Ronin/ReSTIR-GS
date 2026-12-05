@@ -1,0 +1,286 @@
+"""Pack orthographic UV charts and bake calibrated RGB-D observations into a PNG atlas."""
+from collections import defaultdict
+from time import perf_counter
+
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+
+from .visibility import depth_buffer
+
+
+def _adjacency(faces, compatible):
+    """Connect faces incident on the same undirected edge, including nonmanifold edges."""
+    edges = defaultdict(list)
+    neighbors = [[] for _ in faces]
+    for i, (a, b, c) in enumerate(faces):
+        for u, v in ((a, b), (b, c), (c, a)):
+            incident = edges[min(u, v), max(u, v)]
+            for j in incident:
+                if compatible(i, j):
+                    neighbors[i].append(j)
+                    neighbors[j].append(i)
+            incident.append(i)
+    return neighbors
+
+
+def _components(neighbors, ids):
+    remaining = set(ids)
+    for seed in ids:
+        if seed not in remaining:
+            continue
+        remaining.remove(seed)
+        stack = [seed]
+        group = []
+        while stack:
+            i = stack.pop()
+            group.append(i)
+            for j in neighbors[i]:
+                if j in remaining:
+                    remaining.remove(j)
+                    stack.append(j)
+        yield group
+
+
+def _cross(a, b):
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def _separated(p, q):
+    # For clockwise polygons, all corners on or outside one edge imply disjoint interiors.
+    edge = np.roll(p, -1, axis=-2) - p
+    side = _cross(edge[..., None, :], q[..., None, :, :] - p[..., :, None, :])
+    return (side >= 0).all(axis=-1).any(axis=-1)
+
+
+def _overlap_splits(xy):
+    """Sweep projected bounds, then test all six separating edges for interior overlap."""
+    lower, upper = xy.min(axis=1), xy.max(axis=1)
+    order = np.argsort(lower[:, 0], kind="stable")
+    active = []
+    split = set()
+    winding = _cross(xy[:, 1] - xy[:, 0], xy[:, 2] - xy[:, 0])
+    xy = np.where((winding > 0)[:, None, None], xy[:, ::-1], xy)
+    for i in order:
+        if winding[i] == 0:
+            continue
+        active = [j for j in active if upper[j, 0] > lower[i, 0]]
+        candidates = [j for j in active if upper[j, 1] > lower[i, 1] and upper[i, 1] > lower[j, 1]]
+        if candidates:
+            a, b = xy[i], xy[candidates]
+            if (~(_separated(a, b) | _separated(b, a))).any():
+                split.add(i)
+                continue
+        active.append(i)
+    return split
+
+
+def _charts(part, isolated):
+    tri = np.asarray(part.vertices, dtype=float)[part.faces]
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-30)
+    axis = np.argmax(abs(normal), axis=1)
+    sign = np.where(normal[np.arange(len(axis)), axis] < 0, -1, 1)
+    bins = (axis + 1) * sign
+    neighbors = _adjacency(part.faces, lambda i, j: i not in isolated and j not in isolated
+                           and bins[i] == bins[j] and normal[i] @ normal[j] >= 0.5)
+    projected = np.empty((len(tri), 3, 2))
+    for k in range(3):
+        mask = axis == k
+        projected[mask, :, 0] = tri[mask, :, (k + 1) % 3]
+        projected[mask, :, 1] = tri[mask, :, (k + 2) % 3] * -sign[mask, None]
+    for group in _components(neighbors, range(len(tri))):
+        split = _overlap_splits(projected[group]) if len(group) > 1 else set()
+        pieces = [[group[i]] for i in sorted(split)]
+        if split:
+            pieces.extend(_components(neighbors, [f for i, f in enumerate(group) if i not in split]))
+        else:
+            pieces.append(group)
+        for faces in pieces:
+            xy = projected[faces]
+            yield faces, xy - xy.min(axis=(0, 1))
+
+
+def _shelf_layout(extents, texture_size, gutter_px):
+    order = np.lexsort((-extents[:, 0], -extents[:, 1]))
+
+    def shelves(scale):
+        sizes = np.maximum(1, np.ceil(extents * scale).astype(int)) + 2 * gutter_px
+        origins = np.empty_like(sizes)
+        x = y = height = 0
+        for i in order:
+            w, h = sizes[i]
+            if x + w > texture_size:
+                x, y, height = 0, y + height, 0
+            if w > texture_size or y + h > texture_size:
+                return None
+            origins[i] = (x + gutter_px, y + gutter_px)
+            x += w
+            height = max(height, h)
+        return origins
+
+    if shelves(0) is None:
+        raise ValueError("Texture size too small for chart gutters")
+    lo, hi = 0., texture_size / max(extents.max(), 1e-30)
+    for _ in range(32):
+        mid = (lo + hi) / 2
+        if shelves(mid) is None:
+            hi = mid
+        else:
+            lo = mid
+    return lo, shelves(lo)
+
+
+def pack_uv_atlas(parts, *, texture_size=2048, gutter_px=4):
+    """Return corner UV arrays in face order and measured packing statistics."""
+    if texture_size <= 0 or gutter_px < 0:
+        raise ValueError("Expected a positive atlas size and nonnegative gutter")
+    uvs = [np.empty((len(p.faces), 3, 2), dtype=np.float32) for p in parts]
+    isolated = [set() for _ in parts]
+    while True:
+        charts = [(i, faces, xy) for i, part in enumerate(parts) for faces, xy in _charts(part, isolated[i])]
+        if not charts:
+            raise ValueError("Cannot pack an atlas without faces")
+        extents = np.array([xy.max(axis=(0, 1)) for _, _, xy in charts])
+        scale, origins = _shelf_layout(extents, texture_size, gutter_px)
+        area = 0.
+        repack = False
+        for (part, faces, xy), origin in zip(charts, origins):
+            # Row zero of the embedded PNG is v=0 in glTF.
+            uv = ((origin + xy * scale) / texture_size).astype(np.float32)
+            uvs[part][faces] = uv
+            corners = uv.astype(float)
+            area += abs(_cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])).sum() / 2
+            # Rounding a nearly collinear edge into a float accessor can introduce
+            # a new intersection. Each retry permanently isolates the affected faces.
+            if len(faces) > 1:
+                split = _overlap_splits(corners)
+                isolated[part].update(faces[i] for i in split)
+                repack |= bool(split)
+        if not repack:
+            return [uv.reshape(-1, 2) for uv in uvs], dict(
+                chart_count=len(charts), px_per_meter=float(scale), atlas_fill_ratio=float(area))
+
+
+def _rasterize(parts, uv_per_part, size):
+    pos = np.empty((size, size, 3), np.float32)
+    normal = np.empty_like(pos)
+    face_id = np.full((size, size), -1, np.int32)
+    part_id = np.full_like(face_id, -1)
+    for i, (part, uv) in enumerate(zip(parts, uv_per_part, strict=True)):
+        triangles = part.vertices[part.faces]
+        coords = np.asarray(uv, dtype=float).reshape(len(triangles), 3, 2) * size
+        lower = np.maximum(0, np.ceil(coords.min(axis=1) - 0.5).astype(int))
+        upper = np.minimum(size - 1, np.floor(coords.max(axis=1) - 0.5).astype(int))
+        for f, (a, b, c) in enumerate(coords):
+            x0, y0 = lower[f]
+            x1, y1 = upper[f]
+            ab, ac = b - a, c - a
+            det = _cross(ab, ac)
+            if det == 0 or x0 > x1 or y0 > y1:
+                continue
+            y, x = np.ogrid[y0:y1+1, x0:x1+1]
+            dx, dy = x + 0.5 - a[0], y + 0.5 - a[1]
+            u = (dx * ac[1] - dy * ac[0]) / det
+            v = (ab[0] * dy - ab[1] * dx) / det
+            iy, ix = np.nonzero((u >= 0) & (v >= 0) & (u + v <= 1))
+            p, q, r = triangles[f]
+            pixels = (iy + y0, ix + x0)
+            pos[pixels] = p + u[iy, ix, None] * (q - p) + v[iy, ix, None] * (r - p)
+            normal[pixels] = part.normals[f]
+            face_id[pixels] = f
+            part_id[pixels] = i
+    return pos, normal, face_id, part_id
+
+
+def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum):
+    pose = view.world_to_cam
+    cam = pos @ pose[:3, :3].T + pose[:3, 3]
+    z = cam[:, 2]
+    xy = cam[:, :2] / np.maximum(z[:, None], 0.05) * view.k.diagonal()[:2] + view.k[:2, 2]
+    direction = eye - pos
+    cosine = np.sum(direction * normal, axis=1) / np.maximum(np.linalg.norm(direction, axis=1), 1e-20)
+    cosine = np.where(two_sided, abs(cosine), cosine)
+    bounds = np.array(view.size) - 1
+    ids = np.flatnonzero((z > 0.05) & (cosine > 0.15) & ((xy >= 0) & (xy <= bounds)).all(axis=1))
+
+    def visible(pixel, distance):
+        x, y = pixel.T
+        measured = view.depth_m[y, x]
+        return (distance <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(distance - measured) <= 0.08))
+
+    ids = ids[visible(np.rint(xy[ids]).astype(int), z[ids])]
+    base = np.floor(xy[ids]).astype(int)
+    frac = xy[ids] - base
+    weights = cosine[ids]**6 / (z[ids]**3 + 0.01)
+    # Test each bilinear tap as well as the central depth sample so a foreground
+    # silhouette cannot tint a visible background texel at a subpixel boundary.
+    for offset in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        pixel = np.minimum(base + offset, bounds)
+        x, y = pixel.T
+        blend = np.where(offset, frac, 1 - frac).prod(axis=1)
+        w = weights * blend * visible(pixel, z[ids])
+        weight_sum[ids] += w
+        rgb_sum[ids] += w[:, None] * view.rgb[y, x]
+
+
+def _uv_stats(parts, uv_per_part, size):
+    """Recover chart connectivity and projected density for independently supplied UVs."""
+    count = 0
+    uv_area = world_area = 0.
+    for part, uv in zip(parts, uv_per_part, strict=True):
+        xy = uv.reshape(-1, 3, 2).astype(float)
+        corners = np.column_stack((part.faces.ravel(), uv))
+        _, indices = np.unique(corners, axis=0, return_inverse=True)
+        neighbors = _adjacency(indices.reshape(-1, 3), lambda i, j: True)
+        count += sum(1 for _ in _components(neighbors, range(len(xy))))
+        uv_area += abs(_cross(xy[:, 1] - xy[:, 0], xy[:, 2] - xy[:, 0])).sum()
+        tri = part.vertices[part.faces]
+        world_area += abs(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])).max(axis=1).sum()
+    return dict(chart_count=count, px_per_meter=float(size * np.sqrt(uv_area / world_area)) if world_area else 0.)
+
+
+def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=32, gutter_px=4,
+               packing=None):
+    """Bake fit observations at texel centers.
+
+    The UVs already include the packing gutter. Dilation fills all unoccupied pixels
+    regardless of gutter width. Pass the packer's metadata to reuse its measurements.
+    """
+    start = perf_counter()
+    stats = dict(packing) if packing is not None else _uv_stats(parts, uv_per_part, texture_size)
+    pos, normal, face, part_id = _rasterize(parts, uv_per_part, texture_size)
+    valid = face >= 0
+    if not valid.any():
+        raise ValueError("Atlas contains no covered texel centers")
+    pos, normal = pos[valid], normal[valid]
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-20)
+    part_id, face = part_id[valid], face[valid]
+    two_sided = np.array([p.visual_only for p in parts])[part_id]
+    color = np.empty((len(pos), 3), np.uint8)
+    for i, part in enumerate(parts):
+        mask = part_id == i
+        color[mask] = part.colors[face[mask]]
+    vertices = np.concatenate([p.vertices for p in parts])
+    offsets = np.cumsum([0] + [len(p.vertices) for p in parts[:-1]])
+    faces = np.concatenate([p.faces + offset for p, offset in zip(parts, offsets)])
+    rgb_sum = np.zeros_like(pos)
+    weight_sum = np.zeros(len(pos), np.float32)
+    stamps = sorted(fit_stamps)
+    selected = np.linspace(0, len(stamps) - 1, min(max_views, len(stamps)), dtype=int)
+    for index in selected:
+        view = source.observation(stamps[index])
+        rotation = view.world_to_cam[:3, :3]
+        eye = -rotation.T @ view.world_to_cam[:3, 3]
+        depth, _ = depth_buffer(vertices, faces, rotation, eye, view.k, view.size, 0.05)
+        for start_id in range(0, len(pos), 131072):
+            s = slice(start_id, start_id + 131072)
+            _sample_view(view, depth, eye, pos[s], normal[s], two_sided[s], rgb_sum[s], weight_sum[s])
+    baked = weight_sum > 0
+    color[baked] = np.rint(rgb_sum[baked] / weight_sum[baked, None]).clip(0, 255).astype(np.uint8)
+    atlas = np.empty((texture_size, texture_size, 3), np.uint8)
+    atlas[valid] = color
+    nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+    atlas = atlas[tuple(nearest)]
+    stats.update(texture_size=texture_size, valid_texels=len(pos), baked_texels=int(baked.sum()),
+                 fallback_texels=int((~baked).sum()), views_used=len(selected), bake_s=perf_counter() - start)
+    return atlas, stats

@@ -244,7 +244,7 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
             pass
 
 
-def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None):
+def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output)]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -252,6 +252,10 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
         command.append("--repair")
     if overlay is not None:
         command.extend(["--overlay", str(overlay)])
+    if textured:
+        command.append("--textured")
+    if textured or texture_size != 2048:
+        command.extend(["--texture-size", str(texture_size)])
     path = TEMPLATE / "selection.json" if selection is None else Path(selection)
     marks = normalize_legacy_selection(json.loads(path.read_text()))
     lock = verify_lock(frozen, raw_dir)
@@ -260,6 +264,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
         result = room_export.export(
             mesh, route, ARKitScenesSource(raw), marks, output, template=TEMPLATE, repair=repair,
             overlay=overlay, room_prefix=ROOM_PREFIX, command=command, seed_material=_seed_material,
+            textured=textured, texture_size=texture_size,
             room_label=ROOM_LABEL, view_aliases={"tabletop_view": "DiningTabletop"},
         )
     return dict(result, mesh_sha256=lock["artifacts"]["mesh.npz"])
@@ -291,10 +296,20 @@ def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_
 
 
 def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False,
-                 extra_candidates=None, overlay=None):
+                 extra_candidates=None, overlay=None, diagnose_dir=None):
     marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
     with CaptureReader(Path(raw_dir)) as reader:
         return room_upgrade.upgrade_room(
             v1_glb, marks, ARKitScenesSource(reader, filter_confidence=False), output_glb,
-            part_names=part_names, heal_floor=heal_floor, extra_candidates=extra_candidates, overlay=overlay,
+            part_names=part_names, heal_floor=heal_floor, extra_candidates=extra_candidates,
+            overlay=overlay, diagnose_dir=diagnose_dir,
+        )
+
+
+def brief_part(v1_glb, selection_path, raw_dir, output_dir, *, part_names=None):
+    marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
+    with CaptureReader(Path(raw_dir)) as reader:
+        return room_upgrade.build_part_brief(
+            v1_glb, marks, ARKitScenesSource(reader, filter_confidence=False), output_dir,
+            part_names=part_names,
         )

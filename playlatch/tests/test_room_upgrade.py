@@ -390,6 +390,66 @@ class RoomUpgradeTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(report_path.read_text()), fake)
 
+    def test_build_part_brief_and_rejected_candidate_diagnostics(self):
+        source, selection, tf, v1, table = self.canonical_table_fixture()
+        brief_dir = self.work / "briefs"
+        summary = room_upgrade.build_part_brief(v1, selection, source, brief_dir)
+        self.assertEqual(len(summary["parts"]), 1)
+        part_entry = summary["parts"][0]
+        self.assertEqual(part_entry["name"], "Table")
+        self.assertTrue(part_entry["parametric_accepted"])
+        self.assertTrue(Path(part_entry["brief_path"]).is_file())
+        self.assertTrue(Path(part_entry["views_image"]).is_file())
+        brief = json.loads(Path(part_entry["brief_path"]).read_text())
+        self.assertIn("obb_2d", brief)
+        self.assertIn("normal_decomposition", brief)
+        self.assertIsNotNone(brief["z_floor"])
+
+        # Run upgrade-room with --diagnose on an adversarial oversized candidate:
+        # even when rejected, diagnostics must write a visual strip and 3D violation centroid!
+        center = np.array([1.6, .7])
+        bad_tris = room_upgrade._make_box_local(center + np.array([0.4, 0.0]), 2.6, 1.8, *np.eye(2), -.75, .25)
+        bad_cand = room_upgrade.UpgradeCandidate(
+            recipe="external:bad_block", triangles=bad_tris, rgb=(200, 150, 120), is_completed_3d=True,
+        )
+        diag_dir = self.work / "diag"
+        report = room_upgrade.upgrade_room(
+            v1, selection, source, self.work / "v2_diag.glb",
+            extra_candidates={"Table": [bad_cand]}, diagnose_dir=diag_dir,
+        )
+        by_recipe = {c["recipe"]: c for c in report["parts"][0]["candidates"]}
+        self.assertFalse(by_recipe["external:bad_block"]["accepted"])
+        diag = by_recipe["external:bad_block"]["diagnostics"]
+        self.assertIsNotNone(diag["fs_violation_centroid_local"])
+        self.assertTrue(Path(diag["overlay_path"]).is_file())
+
+    def test_cli_brief_part_and_diagnose_flag(self):
+        fake_brief = dict(schema_version=1, parts=[])
+        with patch("playlatch.cli.get_adapter") as get_adapter:
+            adapter = get_adapter.return_value
+            adapter.brief_part.return_value = fake_brief
+            with redirect_stdout(StringIO()):
+                rc = cli.main(["brief-part", "v1.glb", "sel.json", "raw", "brief_out",
+                               "--parts", "Chair", "--format", "arkit"])
+        self.assertEqual(rc, 0)
+        adapter.brief_part.assert_called_once_with(
+            Path("v1.glb"), Path("sel.json"), Path("raw"), Path("brief_out"), part_names=["Chair"],
+        )
+
+        fake_up = dict(schema_version=1, upgraded_parts=["Chair"], healed_floor_faces=0, parts=[])
+        with patch("playlatch.cli.get_adapter") as get_adapter:
+            adapter = get_adapter.return_value
+            adapter.upgrade_room.return_value = fake_up
+            with redirect_stdout(StringIO()):
+                rc = cli.main(["upgrade-room", "v1.glb", "sel.json", "raw", "v2.glb",
+                               "--diagnose", "diag_out", "--format", "arkit"])
+        self.assertEqual(rc, 0)
+        adapter.upgrade_room.assert_called_once_with(
+            Path("v1.glb"), Path("sel.json"), Path("raw"), Path("v2.glb"),
+            part_names=None, heal_floor=False, extra_candidates=None,
+            overlay=None, diagnose_dir=Path("diag_out"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

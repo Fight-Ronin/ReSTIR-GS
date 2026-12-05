@@ -1,0 +1,378 @@
+"""Calibrated texture recovery, chart geometry, and cold Godot import regressions."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+import unittest
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from playlatch import cli
+from playlatch.adapters import arkitscenes, polycam, tum_rgbd
+from playlatch.core import glb, room_export
+from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
+from playlatch.core.texture_bake import bake_atlas, pack_uv_atlas
+from playlatch.tests.test_polycam_adapter import freeze_with_tetrahedra, make_transforms
+
+
+ROOT = Path(__file__).resolve().parents[2]
+TRIAL = ROOT / "outputs/playlatch/route-trial/41069021"
+MARKS = ROOT / "playlatch/reference/arkit_41069021_selection.json"
+K = np.array([[128., 0, 79.5], [0, 128., 79.5], [0, 0, 1.]])
+PALETTE = np.array([
+    [[213, 24, 35], [25, 179, 140], [220, 78, 52], [64, 115, 240]],
+    [[80, 201, 130], [233, 61, 24], [59, 171, 190], [220, 120, 14]],
+    [[190, 46, 80], [55, 205, 60], [230, 75, 175], [53, 114, 186]],
+    [[30, 192, 159], [221, 49, 99], [94, 157, 220], [240, 167, 20]],
+], np.uint8)
+
+
+def mesh_part(name, vertices, faces, color):
+    vertices, faces = np.asarray(vertices, float), np.asarray(faces, int)
+    tri = vertices[faces]
+    normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    return room_export.MeshPart(name, vertices, faces, normals, np.tile(color, (len(faces), 1)).astype(np.uint8))
+
+
+def wall():
+    return mesh_part("Wall", [[-1, -1, 2], [1, -1, 2], [1, 1, 2], [-1, 1, 2]],
+                     [[0, 2, 1], [0, 3, 2]], [0, 0, 90])
+
+
+def export_cli(frozen, raw, room, *flags):
+    with redirect_stdout(StringIO()) as output:
+        cli.main(["export-room", str(frozen), str(raw), str(room), *flags])
+    return json.loads(output.getvalue())
+
+
+def checker_capture(root):
+    """Three translated cameras, one at a fractional pixel shift, with an analytic RGB target."""
+    raw, frozen = root / "sequence", root / "frozen"
+    raw.mkdir()
+    frozen.mkdir()
+    indices = {key: [] for key in ("rgb", "depth", "groundtruth")}
+    y, x = np.indices((160, 160))
+    for t, shift in enumerate((-7., 0.25, 6.)):
+        rgb = PALETTE[((y - 15.5) // 32).astype(int).clip(0, 3),
+                      ((x + shift - 15.5) // 32).astype(int).clip(0, 3)]
+        Image.fromarray(rgb).save(raw / f"{t}.png")
+        indices["rgb"].append(f"{t} {t}.png")
+        indices["depth"].append(f"{t} depth.png")
+        indices["groundtruth"].append(f"{t} {shift / 64} 0 0 0 0 0 1")
+    for key, lines in indices.items():
+        (raw / f"{key}.txt").write_text("\n".join(lines))
+    Image.fromarray(np.full((160, 160), 10000, np.uint16)).save(raw / "depth.png")
+    (raw / "intrinsics.json").write_text(json.dumps(dict(k=K.tolist(), capture_to_gltf=np.eye(4).tolist())))
+    part = wall()
+    truth = PALETTE.repeat(32, axis=0).repeat(32, axis=1)
+    y, x = np.indices(truth.shape[:2])
+    for i, mask in enumerate((x >= y, x < y)):
+        part.colors[i] = np.rint(truth[mask].mean(axis=0))
+    np.savez(frozen / "mesh.npz", **{k: getattr(part, k) for k in ("vertices", "faces", "normals", "colors")})
+    with tum_rgbd.TUMSource(raw) as source:
+        stamps = source.registered_stamps()
+        np.savez(frozen / "prediction.npz", fit_stamps=stamps, time=stamps, size=[source.size] * 3,
+                 k=[K] * 3, world_to_cam=[source.world_to_cam(t) for t in stamps])
+        artifacts = {name: glb.digest(frozen / name) for name in ("prediction.npz", "mesh.npz")}
+        (frozen / "freeze.json").write_text(json.dumps(dict(raw=source.raw_hashes(), artifacts=artifacts)))
+    return raw, frozen, truth
+
+
+def embedded_png(test, doc, binary):
+    material, = doc["materials"]
+    test.assertTrue(material["doubleSided"])
+    test.assertEqual(material["pbrMetallicRoughness"],
+                     dict(baseColorTexture=dict(index=0), roughnessFactor=1, metallicFactor=0))
+    test.assertEqual(doc["textures"], [dict(sampler=0, source=0)])
+    test.assertEqual(doc["samplers"], [dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)])
+    image, = doc["images"]
+    test.assertEqual(image["mimeType"], "image/png")
+    view = doc["bufferViews"][image["bufferView"]]
+    test.assertNotIn("target", view)
+    offset = view["byteOffset"]
+    test.assertEqual(offset % 4, 0)
+    with Image.open(BytesIO(binary[offset:offset + view["byteLength"]])) as png:
+        test.assertEqual((png.format, png.mode), ("PNG", "RGB"))
+        return np.asarray(png)
+
+
+class TextureTests(unittest.TestCase):
+    def test_checkerboard_and_legacy_export(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        raw, frozen, truth = checker_capture(root)
+        room = root / "room"
+        legacy = export_cli(frozen, raw, room)
+        generated = room / "generated"
+        doc, binary = glb.load_glb(generated / legacy["glb"])
+        attr = doc["meshes"][0]["primitives"][0]["attributes"]
+        self.assertEqual(set(attr), {"POSITION", "NORMAL", "COLOR_0"})
+        self.assertNotIn("images", doc)
+        self.assertNotIn("texture_bake", legacy)
+        self.assertIn('material_override = SubResource("captured")', (generated / "layout.tscn").read_text())
+        linear = glb.array(doc, binary, attr["COLOR_0"])[::3]
+        srgb = 255 * np.where(linear <= .0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - .055)
+        y, x = np.indices(truth.shape[:2])
+        flat = srgb[(x < y).astype(int)]
+
+        textured = export_cli(frozen, raw, room, "--textured", "--texture-size", "136")
+        stats = textured["texture_bake"]
+        self.assertEqual((stats["valid_texels"], stats["baked_texels"], stats["views_used"]), (128**2, 128**2, 3))
+        self.assertIn("--textured --texture-size 136", (room / "README.md").read_text())
+        self.assertNotIn('SubResource("captured")', (generated / "layout.tscn").read_text())
+        doc, binary = glb.load_glb(generated / textured["glb"])
+        atlas = embedded_png(self, doc, binary)
+        attr = doc["meshes"][0]["primitives"][0]["attributes"]
+        self.assertEqual(set(attr), {"POSITION", "NORMAL", "TEXCOORD_0"})
+        uv = glb.array(doc, binary, attr["TEXCOORD_0"])
+        positions = glb.array(doc, binary, attr["POSITION"])
+        # Independent glTF top-left expectation at every exported geometry corner.
+        np.testing.assert_allclose(uv * 136, 4 + (positions[:, :2] + 1) * 64, atol=1e-5)
+        recovered = atlas[4:-4, 4:-4]
+        np.testing.assert_allclose(recovered[16::32, 16::32], PALETTE, atol=1)
+        # The four outermost gutter corners extend the corresponding image corners.
+        np.testing.assert_array_equal(atlas[[0, 0, -1, -1], [0, -1, 0, -1]],
+                                      PALETTE[[0, 0, -1, -1], [0, -1, 0, -1]])
+
+        def psnr(image):
+            return 10 * np.log10(255**2 / np.mean((image.astype(float) - truth)**2))
+
+        score, baseline = psnr(recovered), psnr(flat)
+        self.assertGreater(score, 30)
+        self.assertGreater(score - baseline, 15)
+        print(f"CHECKER all 16 squares, full-wall PSNR={score:.6f} dB, flat={baseline:.6f} dB, {stats}")
+
+    def test_occluding_crate(self):
+        back = wall()
+        xy = [[-.2, -.2], [.2, -.2], [.2, .2], [-.2, .2]]
+        crate = mesh_part("Crate", [[x, y, z] for z in (1, 1.3) for x, y in xy],
+                          [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                           [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                           [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]], [0, 255, 0])
+        y, x = np.indices((160, 160))
+        rgb = np.zeros((160, 160, 3), np.uint8)
+        rgb[..., 2] = 130 + 100 * ((x // 12 + y // 12) % 2)
+        rgb[(abs(x - 79.5) <= 25.6) & (abs(y - 79.5) <= 25.6)] = [255, 0, 0]
+        # No measured depth: only the combined mesh can reject the foreground.
+        view = ViewObservation(0, (160, 160), K, np.eye(4), rgb, np.zeros((160, 160)))
+        parts = [back, crate]
+        uv, _ = pack_uv_atlas(parts, texture_size=256)
+        atlas, stats = bake_atlas(parts, uv, InMemoryCaptureSource([view]), [0], texture_size=256)
+        lo, hi = uv[0].min(axis=0) * 256, uv[0].max(axis=0) * 256
+        ys, xs = np.indices((256, 256)) + .5
+        world_x, world_y = 2 * (xs - lo[0]) / (hi[0] - lo[0]) - 1, 2 * (ys - lo[1]) / (hi[1] - lo[1]) - 1
+        wall_pixels = (abs(world_x) < 1) & (abs(world_y) < 1)
+        self.assertEqual(atlas[wall_pixels, 0].max(), 0)
+        hidden = (abs(world_x) < .38) & (abs(world_y) < .38)
+        self.assertTrue((atlas[hidden] == back.colors[0]).all())
+        self.assertGreater(atlas[wall_pixels, 2].max(), 220)
+        self.assertGreater((atlas == [255, 0, 0]).all(axis=2).sum(), 100)
+        self.assertGreater(stats["fallback_texels"], 0)
+
+    def test_signed_normals_depth_and_fit_sampling(self):
+        part = wall()
+        part.normals *= -1
+        uv, _ = pack_uv_atlas([part], texture_size=64)
+        frames = [ViewObservation(t, (160, 160), K, np.eye(4), np.full((160, 160, 3), 240, np.uint8),
+                                  np.full((160, 160), z)) for t, z in ((0, 1.), (4, 2.), (9, 1.))]
+        source = InMemoryCaptureSource(frames)
+
+        def run(stamps, limit):
+            return bake_atlas([part], uv, source, stamps, texture_size=64, max_views=limit)
+
+        self.assertEqual(run([4], 1)[1]["baked_texels"], 0)
+        part.visual_only = True
+        atlas, stats = run([4], 1)
+        self.assertTrue((atlas == 240).all())
+        self.assertEqual(stats["fallback_texels"], 0)
+        atlas, stats = run([0, 4, 9], 2)
+        self.assertEqual((stats["views_used"], stats["baked_texels"]), (2, 0))
+        self.assertTrue((atlas == part.colors[0]).all())
+
+    def test_sharp_front_view_dominates_grazing_view(self):
+        # Both cameras look directly at the same point from two metres away.
+        sine, cosine = np.sqrt(.75), .5
+        rotation = np.array([[cosine, 0, -sine], [0, 1, 0], [sine, 0, cosine]])
+        target = np.array([0., 0., 2.])
+        grazing = np.eye(4)
+        grazing[:3, :3] = rotation
+        grazing[:3, 3] = [0, 0, 2] - rotation @ target
+        frames = [ViewObservation(t, (160, 160), K, pose, np.full((160, 160, 3), rgb, np.uint8),
+                                  np.zeros((160, 160))) for t, (pose, rgb) in enumerate(
+                                      [(np.eye(4), [0, 0, 255]), (grazing, [255, 0, 0])])]
+        parts = [wall()]
+        uv, _ = pack_uv_atlas(parts, texture_size=65)
+        atlas, _ = bake_atlas(parts, uv, InMemoryCaptureSource(frames), [0, 1], texture_size=65)
+        np.testing.assert_array_equal(atlas[32, 32], [4, 0, 251])
+
+    def test_projected_overlap_and_density(self):
+        # A connected rising strip wraps past its first sector in projection.
+        vertices = []
+        faces = []
+        for i in range(12):
+            theta = i * np.pi / 4
+            vertices.extend([[r * np.cos(theta), r * np.sin(theta), i * .01] for r in (1, 2)])
+            if i:
+                a = 2 * i - 2
+                faces.extend([[a, a + 1, a + 3], [a, a + 3, a + 2]])
+        strip = mesh_part("Strip", vertices, faces, [12, 34, 56])
+        parts = [strip, wall()]
+        uvs, stats = pack_uv_atlas(parts, texture_size=256)
+        self.assertGreater(stats["chart_count"], 2)
+        for part, uv in zip(parts, uvs):
+            self.assertEqual(uv.dtype, np.float32)
+            self.assertTrue(((uv >= 4/256) & (uv <= 1 - 4/256)).all())
+            lengths = np.linalg.norm(np.diff(part.vertices[part.faces, :2], axis=1), axis=2)
+            uv_lengths = np.linalg.norm(np.diff(uv.reshape(-1, 3, 2), axis=1), axis=2)
+            np.testing.assert_allclose(uv_lengths * 256, lengths * stats["px_per_meter"], atol=3e-5)
+        tris = np.concatenate(uvs).reshape(-1, 3, 2)
+        for i, tri in enumerate(tris):
+            for other in tris[:i]:
+                area, _ = cv2.intersectConvexConvex(tri, other)
+                self.assertLessEqual(area, 1e-7)
+        with self.assertRaisesRegex(ValueError, "gutters"):
+            pack_uv_atlas(parts, texture_size=8)
+
+    def test_float32_rounding_cannot_fold_a_chart(self):
+        # Two thin triangles lie on opposite sides of a diagonal in world space.
+        # When packed together, rounding to float32 puts both on the same side.
+        slender = mesh_part("Seam", [[0, 0, 0], [1, .85, 0], [.3, .255 + 1e-10, 0],
+                                    [.35, .85 * .35 - 1e-10, 0]], [[0, 1, 2], [1, 0, 3]], [12, 34, 56])
+        uv, stats = pack_uv_atlas([slender], texture_size=128)
+        self.assertEqual(stats["chart_count"], 2)
+        a, b = uv[0].reshape(2, 3, 2)
+        self.assertTrue((a.max(axis=0) < b.min(axis=0)).any() or (b.max(axis=0) < a.min(axis=0)).any())
+
+    def test_reflection_preserves_corner_correspondence(self):
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=64)
+        transform = np.diag([-1., 1., 1., 1.])
+        root = Path(self.enterContext(TemporaryDirectory()))
+        room_export.write_mesh(root / "wall.glb", [part], transform,
+                               atlas_rgb=np.zeros((64, 64, 3), np.uint8), uv_per_part=uv)
+        doc, binary = glb.load_glb(root / "wall.glb")
+        attr = doc["meshes"][0]["primitives"][0]["attributes"]
+        np.testing.assert_array_equal(glb.array(doc, binary, attr["POSITION"]),
+                                      part.vertices[part.faces[:, ::-1].ravel()] @ transform[:3, :3])
+        np.testing.assert_array_equal(glb.array(doc, binary, attr["TEXCOORD_0"]),
+                                      uv[0].reshape(-1, 3, 2)[:, ::-1].reshape(-1, 2))
+
+    def test_cli_minimum_size(self):
+        with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as failure:
+            cli.main(["export-room", "frozen", "capture", "room", "--texture-size", "63"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("--texture-size must be at least 64", err.getvalue())
+
+    def test_polycam_textured_export(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        raw, frozen, room = root / "raw", root / "frozen", root / "room"
+        make_transforms(raw)
+        with polycam.PolycamSource(raw) as source:
+            freeze_with_tetrahedra(source, frozen)
+        result = export_cli(frozen, raw, room, "--textured", "--texture-size", "256")
+        self.assertGreater(result["texture_bake"]["baked_texels"], 0)
+        self.assertIn("--format polycam --textured --texture-size 256", (room / "README.md").read_text())
+
+
+RUNTIME_PROBE = '''extends SceneTree
+
+func _initialize():
+    check_room.call_deferred()
+
+func check_room():
+    var room = load("res://room.tscn").instantiate()
+    root.add_child(room)
+    await physics_frame
+    var shell: MeshInstance3D = room.get_node("RoomGeometry/RoomShell")
+    var surface := shell.get_active_material(0) as StandardMaterial3D
+    assert(shell.material_override == null and surface.albedo_texture != null)
+    assert(surface.albedo_texture.get_width() == 1024 and surface.albedo_texture.get_height() == 1024)
+    var top: MeshInstance3D = room.get_node("RoomGeometry/DiningTabletop")
+    assert(top.get_active_material(0) == load("res://tabletop.tres"))
+    var trigger: Area3D = top.get_node("Trigger")
+    assert(trigger.monitoring and trigger.get_node("Shape").shape is SphereShape3D)
+    var bodies := top.find_children("*", "StaticBody3D", false, false)
+    assert(bodies.size() == 1 and bodies[0].get_child(0).shape is ConcavePolygonShape3D)
+    print("ROOM_TEXTURE_OK shell=1024x1024 tabletop=res://tabletop.tres Area3D=1 trimesh=1")
+    quit()
+'''
+
+
+class CapturedRoomTests(unittest.TestCase):
+    @unittest.skipUnless((TRIAL / "first/freeze.json").is_file() and (TRIAL / "raw/lowres_depth.zip").is_file(),
+                         "Requires the frozen 41069021 room and raw observations")
+    def test_real_room(self):
+        work = Path(self.enterContext(TemporaryDirectory()))
+        room = work / "room"
+        start = perf_counter()
+        result = export_cli(TRIAL / "first", TRIAL / "raw", room, "--repair", "--textured",
+                            "--texture-size", "1024", "--selection", str(MARKS))
+        elapsed = perf_counter() - start
+        stats = result["texture_bake"]
+        self.assertEqual(stats["texture_size"], 1024)
+        self.assertEqual(stats["views_used"], 32)
+        self.assertGreater(stats["baked_texels"], 0)
+        self.assertEqual(stats["baked_texels"] + stats["fallback_texels"], stats["valid_texels"])
+        generated = room / "generated"
+        model = generated / result["glb"]
+        doc, binary = glb.load_glb(model)
+        self.assertEqual(embedded_png(self, doc, binary).shape, (1024, 1024, 3))
+        for mesh in doc["meshes"]:
+            for prim in mesh["primitives"]:
+                self.assertEqual(set(prim["attributes"]), {"POSITION", "NORMAL", "TEXCOORD_0"})
+                self.assertEqual(prim["material"], 0)
+        self.assertNotIn('SubResource("captured")', (generated / "layout.tscn").read_text())
+        decision, = arkitscenes.match_room_glb(model, MARKS, TRIAL / "raw", v1_glb=model)["parts"]
+        self.assertEqual(decision["source_backed"]["status"], "matched_unique")
+        print(f"41069021 wall_s={elapsed:.6f} export_s={result['export_s']} faces={result['faces']} "
+              f"GLB={model.name} bytes={model.stat().st_size} matched_unique {json.dumps(stats, sort_keys=True)}")
+
+        try:
+            godot = cli.godot_executable(None)
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        wrapper = room / "room.tscn"
+        scene = wrapper.read_text().replace('[node name="Room"', '[sub_resource type="SphereShape3D" id="sphere"]\n\n'
+                                           '[node name="Room"', 1)
+        wrapper.write_text(scene + '''
+[node name="Trigger" type="Area3D" parent="RoomGeometry/DiningTabletop"]
+
+[node name="Shape" type="CollisionShape3D" parent="RoomGeometry/DiningTabletop/Trigger"]
+shape = SubResource("sphere")
+''')
+        probe = work / "verify.gd"
+        probe.write_text(RUNTIME_PROBE)
+        home = work / "home"
+        editor = home / "Library/Application Support/Godot"
+        editor.mkdir(parents=True)
+        env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                   XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"),
+                   XDG_DATA_HOME=str(home / "data"))
+        if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+            # The isolated editor and game cannot query the user's macOS keychain.
+            (editor / "editor_settings-4.7.tres").write_text(
+                '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n'
+                'network/tls/editor_tls_certificates = "/etc/ssl/cert.pem"\n')
+            (room / "override.cfg").write_text('[network]\ntls/certificate_bundle_override="/etc/ssl/cert.pem"\n')
+
+        def engine(*args):
+            run = subprocess.run([godot, "--headless", "--path", room, "--log-file", work / "engine.log", *args],
+                                 env=env, cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 timeout=90)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertNotIn("ERROR:", run.stdout)
+            return run.stdout
+
+        version = engine("--version").strip()
+        self.assertIn("4.7.2", version)
+        engine("--import")
+        output = engine("--quit-after", "240", "--script", probe)
+        marker, = [line for line in output.splitlines() if line.startswith("ROOM_TEXTURE_OK")]
+        print(f"Godot {version} headless import and runtime: 0 errors. {marker}")

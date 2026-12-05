@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.spatial import cKDTree
 
-from .capture import CaptureSource
+from .capture import CaptureSource, backproject
 from .glb import append_array, digest, load_glb, save_glb, srgb_to_linear
 from .room_transfer import (
     _accessor,
@@ -748,6 +748,290 @@ def _render_upgrade_overlay(v2_glb, selection, source: CaptureSource, upgraded_n
         canvas.save(out_png)
 
 
+def _safe_slug(text):
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(text)).strip("_") or "candidate"
+
+
+def _diagnose_candidate_views(candidate: UpgradeCandidate, v1_nodes, target_idx, part, obs_views,
+                              capture_to_gltf, out_png=None, depth_margin=0.08):
+    """Compute per-view free-space diagnostics, 3D violation centroid, and optional visual strip."""
+    test_nodes = list(v1_nodes)
+    orig = v1_nodes[target_idx]
+    test_nodes[target_idx] = type(orig)(orig.index, orig.name, orig.part_id, candidate.triangles,
+                                        orig.path_indices, orig.local_bounds)
+    basis = _up_basis(capture_to_gltf)
+    center_world = orig.triangles.reshape(-1, 3).mean(axis=0)
+    center_local = _to_local(center_world[None, :], basis)[0]
+
+    per_view = []
+    fs_points_world = []
+    tiles = []
+    for view_i, (t, obs) in enumerate(obs_views):
+        depth, face, owners = project_scene(test_nodes, obs.k, obs.world_to_cam, obs.depth_m.shape)
+        hit = face >= 0
+        is_part = np.zeros(face.shape, bool)
+        is_part[hit] = owners[face[hit]] == target_idx
+        z = obs.depth_m
+        valid = is_part & (z > 0)
+        agree = valid & (np.abs(z - depth) <= depth_margin)
+        fs = valid & (depth < z - depth_margin)
+        other = is_part & ~agree & ~fs
+        seen = int(valid.sum())
+        ok_n = int(agree.sum())
+        fs_n = int(fs.sum())
+        per_view.append(dict(
+            stamp=round(float(t), 3),
+            seen_px=seen,
+            ok_px=ok_n,
+            fs_violation_px=fs_n,
+            fs_violation_ratio=round(float(fs_n / max(1, seen)), 4),
+        ))
+        if fs_n > 0:
+            ys, xs = np.nonzero(fs)
+            step = max(1, len(xs) // 400)
+            pts_w = backproject(np.column_stack((xs[::step], ys[::step])), depth[ys[::step], xs[::step]],
+                                obs.k, obs.world_to_cam)
+            fs_points_world.append(pts_w)
+        if out_png is not None and view_i < 4:
+            vis = obs.rgb.astype(float).copy()
+            vis[agree] = 0.5 * vis[agree] + 0.5 * np.array([40, 225, 95])
+            vis[other] = 0.5 * vis[other] + 0.5 * np.array([70, 175, 255])
+            vis[fs] = 0.4 * vis[fs] + 0.6 * np.array([255, 50, 50])
+            im = Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8))
+            ImageDraw.Draw(im).text(
+                (6, 6),
+                f"{candidate.recipe} t={t:.2f} ok={ok_n} fs={fs_n}",
+                fill=(255, 255, 0),
+            )
+            tiles.append(im)
+
+    if out_png is not None and tiles:
+        w, h = tiles[0].size
+        strip = Image.new("RGB", (w * len(tiles), h))
+        for i, tile in enumerate(tiles):
+            strip.paste(tile, (i * w, 0))
+        Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+        strip.save(out_png)
+
+    fs_centroid_local = None
+    if fs_points_world:
+        all_fs = np.vstack(fs_points_world)
+        delta_local = _to_local(all_fs, basis) - center_local
+        fs_centroid_local = [round(float(v), 4) for v in delta_local.mean(axis=0)]
+
+    worst = max(per_view, key=lambda v: v["fs_violation_ratio"]) if per_view else None
+    result = dict(
+        worst_view_stamp=worst["stamp"] if worst else None,
+        worst_view_fs_ratio=worst["fs_violation_ratio"] if worst else 0.0,
+        fs_violation_centroid_local=fs_centroid_local,
+        per_view=per_view,
+    )
+    if out_png is not None and tiles:
+        result["overlay_path"] = str(out_png)
+    return result
+
+
+def build_part_brief(v1_glb, selection, source: CaptureSource, output_dir, *, part_names=None, capture_to_gltf=None):
+    """Export structured 3D metric briefs and multi-view contact sheets for agentic/external modeling."""
+    t0 = perf_counter()
+    if isinstance(selection, (str, Path)):
+        selection = json.loads(Path(selection).read_text())
+    v1_glb, output_dir = Path(v1_glb), Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    transform = source.capture_to_gltf if capture_to_gltf is None else np.asarray(capture_to_gltf, float)
+    basis = _up_basis(transform)
+
+    doc, binary = load_glb(v1_glb)
+    v1_nodes = mesh_nodes(doc, binary, transform)
+    shell_node = next((n for n in v1_nodes if n.name == "RoomShell"), None)
+    shell_local = _to_local(shell_node.triangles.reshape(-1, 3), basis) if shell_node is not None else np.empty((0, 3))
+
+    selected_parts = [p for p in selection.get("parts", []) if not p.get("visual_only")]
+    if part_names is not None:
+        wanted = set(part_names)
+        unknown = wanted - {p["name"] for p in selected_parts}
+        if unknown:
+            raise ValueError(f"Unknown brief parts: {sorted(unknown)}")
+        selected_parts = [p for p in selected_parts if p["name"] in wanted]
+
+    briefs = []
+    for part in selected_parts:
+        name = part["name"]
+        target_idx = next((i for i, n in enumerate(v1_nodes) if n.name == name), None)
+        if target_idx is None:
+            raise ValueError(f"Selection part {name!r} not found in {v1_glb}")
+        v1_node = v1_nodes[target_idx]
+        reference = _reference(v1_node)
+        pts_world = v1_node.triangles.reshape(-1, 3)
+        pts_local = _to_local(pts_world, basis)
+        xy = pts_local[:, :2]
+        obb_center, obb_w, obb_h, ax_x, ax_y = _fit_obb_2d(xy)
+        lateral_span = max(obb_w, obb_h)
+
+        c0 = 0.5 * (xy.min(axis=0) + xy.max(axis=0))
+        d0 = np.linalg.norm(xy - c0, axis=1)
+        rim = xy[d0 >= np.percentile(d0, 65)]
+        cx, cy, _ = _fit_circle_2d(rim if len(rim) >= 6 else xy)
+        radius = float(np.percentile(np.linalg.norm(xy - np.array([cx, cy]), axis=1), 98))
+
+        z_min_loc = float(pts_local[:, 2].min())
+        z_max_loc = float(pts_local[:, 2].max())
+        z_floor = _estimate_local_floor(shell_local, obb_center, lateral_span, z_min_loc)
+        median_rgb = _sample_part_color(v1_node, part, source)
+
+        # Surface-normal decomposition in gravity-aligned local (u, v, up) frame
+        tri_loc = _to_local(v1_node.triangles.reshape(-1, 3), basis).reshape(-1, 3, 3)
+        fn = np.cross(tri_loc[:, 1] - tri_loc[:, 0], tri_loc[:, 2] - tri_loc[:, 0])
+        unit_n = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        centroids = tri_loc.mean(axis=1)
+        horiz_mask = np.abs(unit_n[:, 2]) > 0.70
+        vert_mask = np.abs(unit_n[:, 2]) < 0.55
+
+        normal_decomp = dict(
+            horizontal_faces=int(horiz_mask.sum()),
+            vertical_faces=int(vert_mask.sum()),
+        )
+        if horiz_mask.any():
+            h_pts = tri_loc[horiz_mask].reshape(-1, 3)
+            z_horiz = float(np.median(h_pts[:, 2]))
+            normal_decomp["horizontal_z_median"] = round(z_horiz, 4)
+            upper_vert_mask = vert_mask & (centroids[:, 2] > z_horiz + 0.06)
+            normal_decomp["upper_vertical_faces"] = int(upper_vert_mask.sum())
+            if int(upper_vert_mask.sum()) >= 6:
+                v_pts = tri_loc[upper_vert_mask].reshape(-1, 3)
+                vxy = v_pts[:, :2]
+                vmean = vxy.mean(axis=0)
+                _, _, vt = np.linalg.svd(vxy - vmean, full_matrices=False)
+                width_dir = vt[0]
+                fwd_uv = np.array([-width_dir[1], width_dir[0]])
+                if np.dot(fwd_uv, h_pts[:, :2].mean(axis=0) - vmean) < 0:
+                    fwd_uv = -fwd_uv
+                fwd_uv /= np.linalg.norm(fwd_uv)
+                right_uv = np.array([fwd_uv[1], -fwd_uv[0]])
+                origin_uv = h_pts[:, :2].mean(axis=0)
+
+                def _proj_f(p3):
+                    d = p3[:, :2] - origin_uv
+                    return np.column_stack([d @ right_uv, d @ fwd_uv, p3[:, 2]])
+
+                hl = _proj_f(h_pts)
+                vl = _proj_f(v_pts)
+                m_v, b_v = np.polyfit(vl[:, 2], vl[:, 1], 1) if np.ptp(vl[:, 2]) > 0.03 else (0.0, float(np.median(vl[:, 1])))
+                v_top_z = float(np.percentile(vl[:, 2], 98))
+                normal_decomp["facing_frame"] = dict(
+                    origin_uv=[round(float(x), 4) for x in origin_uv],
+                    origin_world=[round(float(x), 4) for x in _to_world(np.array([[origin_uv[0], origin_uv[1], z_horiz]]), basis)[0]],
+                    fwd_uv=[round(float(x), 4) for x in fwd_uv],
+                    right_uv=[round(float(x), 4) for x in right_uv],
+                    fwd_world=[round(float(x), 4) for x in _to_world(np.array([[fwd_uv[0], fwd_uv[1], 0.0]]), basis)[0]],
+                    right_world=[round(float(x), 4) for x in _to_world(np.array([[right_uv[0], right_uv[1], 0.0]]), basis)[0]],
+                    horizontal_x_range=[round(float(x), 4) for x in np.percentile(hl[:, 0], [2, 98])],
+                    horizontal_y_range=[round(float(x), 4) for x in np.percentile(hl[:, 1], [2, 98])],
+                    vertical_x_range=[round(float(x), 4) for x in np.percentile(vl[:, 0], [2, 98])],
+                    vertical_y_range=[round(float(x), 4) for x in np.percentile(vl[:, 1], [2, 98])],
+                    vertical_z_range=[round(float(x), 4) for x in np.percentile(vl[:, 2], [2, 98])],
+                    vertical_recline_deg=round(float(np.rad2deg(np.arctan(-m_v))), 2),
+                    vertical_y_at_horizontal_z=round(float(m_v * z_horiz + b_v), 4),
+                    vertical_y_at_top_z=round(float(m_v * v_top_z + b_v), 4),
+                )
+
+        # Observe multi-view calibrated frames and evaluate parametric baseline
+        center_w = 0.5 * (np.array(reference["bbox_min"], float) + np.array(reference["bbox_max"], float))
+        obs_views = _sample_observing_views(source, part["fit_stamp"], center_w, max_views=6)
+        if not obs_views:
+            obs_views = [(part["fit_stamp"], source.observation(part["fit_stamp"]))]
+
+        param_cands = generate_parametric_candidates(v1_node, shell_node, part, source, transform)
+        param_scores = sorted(
+            (_score_candidate(c, v1_nodes, target_idx, part, reference, obs_views, capture_to_gltf=transform)
+             for c in param_cands),
+            key=lambda e: e["score"],
+            reverse=True,
+        )
+
+        # Save multi-view RGB contact sheet with primary selection polygon drawn in gold
+        tiles = []
+        for idx_v, (t, obs) in enumerate(obs_views[:6]):
+            vis = obs.rgb.copy()
+            if idx_v == 0 and part.get("outline"):
+                cv2.polylines(vis, [np.asarray(part["outline"], np.int32)], True, (255, 200, 40), 1)
+                for hole in part.get("exclude", []):
+                    cv2.polylines(vis, [np.asarray(hole, np.int32)], True, (255, 85, 165), 1)
+            cam = obs.world_to_cam[:3, :3] @ center_w + obs.world_to_cam[:3, 3]
+            im = Image.fromarray(vis)
+            ImageDraw.Draw(im).text(
+                (6, 6),
+                f"{name} t={t:.2f} d={float(cam[2]):.2f}m",
+                fill=(255, 255, 0),
+            )
+            tiles.append(im)
+        views_path = output_dir / f"{_safe_slug(name)}_views.png"
+        if tiles:
+            cols = min(3, len(tiles))
+            rows_n = (len(tiles) + cols - 1) // cols
+            w, h = tiles[0].size
+            grid = Image.new("RGB", (w * cols, h * rows_n), (35, 48, 57))
+            for idx_t, tile in enumerate(tiles):
+                grid.paste(tile, ((idx_t % cols) * w, (idx_t // cols) * h))
+            grid.save(views_path)
+
+        brief = dict(
+            schema_version=1,
+            capture=selection.get("capture"),
+            part=name,
+            fit_stamp=part["fit_stamp"],
+            v1_faces=int(len(v1_node.triangles)),
+            median_srgb=list(median_rgb),
+            capture_to_gltf=np.asarray(transform, float).tolist(),
+            up_basis=dict(u=basis[0].tolist(), v=basis[1].tolist(), up=basis[2].tolist()),
+            bbox_world=dict(
+                min=[round(float(x), 4) for x in reference["bbox_min"]],
+                max=[round(float(x), 4) for x in reference["bbox_max"]],
+                size=[round(float(b - a), 4) for a, b in zip(reference["bbox_min"], reference["bbox_max"])],
+            ),
+            local_z_range=[round(z_min_loc, 4), round(z_max_loc, 4)],
+            z_floor=round(z_floor, 4) if z_floor is not None else None,
+            height_above_floor_m=round(z_max_loc - z_floor, 4) if z_floor is not None else None,
+            obb_2d=dict(
+                center_uv=[round(float(x), 4) for x in obb_center],
+                center_world=[round(float(x), 4) for x in _to_world(np.array([[obb_center[0], obb_center[1], 0.5 * (z_min_loc + z_max_loc)]]), basis)[0]],
+                width_m=round(obb_w, 4),
+                length_m=round(obb_h, 4),
+                axis_x_uv=[round(float(x), 4) for x in ax_x],
+                axis_y_uv=[round(float(x), 4) for x in ax_y],
+                axis_x_world=[round(float(x), 4) for x in _to_world(np.array([[ax_x[0], ax_x[1], 0.0]]), basis)[0]],
+                axis_y_world=[round(float(x), 4) for x in _to_world(np.array([[ax_y[0], ax_y[1], 0.0]]), basis)[0]],
+            ),
+            circle_2d=dict(center_uv=[round(cx, 4), round(cy, 4)], radius_m=round(radius, 4)),
+            normal_decomposition=normal_decomp,
+            observing_views=[round(float(t), 3) for t, _ in obs_views],
+            views_image=str(views_path) if tiles else None,
+            parametric_baseline=dict(
+                any_accepted=any(e["accepted"] for e in param_scores),
+                top_recipe=param_scores[0]["recipe"] if param_scores else None,
+                top_score=param_scores[0]["score"] if param_scores else None,
+                candidates=param_scores,
+            ),
+        )
+        brief_path = output_dir / f"{_safe_slug(name)}_brief.json"
+        brief_path.write_text(json.dumps(brief, indent=2, allow_nan=False) + "\n")
+        brief["brief_path"] = str(brief_path)
+        briefs.append(brief)
+
+    summary = dict(
+        schema_version=1,
+        capture=selection.get("capture"),
+        v1_glb=str(v1_glb),
+        output_dir=str(output_dir),
+        elapsed_s=round(perf_counter() - t0, 3),
+        parts=[dict(name=b["part"], brief_path=b["brief_path"], views_image=b["views_image"],
+                    parametric_accepted=b["parametric_baseline"]["any_accepted"],
+                    top_parametric=b["parametric_baseline"]["top_recipe"]) for b in briefs],
+    )
+    (output_dir / "index.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    return summary
+
+
 def upgrade_room(
     v1_glb,
     selection,
@@ -759,6 +1043,7 @@ def upgrade_room(
     extra_candidates=None,
     capture_to_gltf=None,
     overlay=None,
+    diagnose_dir=None,
 ):
     """Upgrade selected rough v1 scan parts into verified clean low-poly v2 meshes.
 
@@ -832,6 +1117,18 @@ def upgrade_room(
             entry = _score_candidate(cand, v1_nodes, target_idx, part, reference, obs_views, capture_to_gltf=transform)
             scored.append((entry, cand))
         scored.sort(key=lambda pair: pair[0]["score"], reverse=True)
+
+        if diagnose_dir is not None and scored:
+            diag_root = Path(diagnose_dir)
+            to_diag = [scored[0]]
+            best_ext = next((pair for pair in scored if pair[0]["recipe"].startswith("external:")), None)
+            if best_ext is not None and best_ext is not scored[0]:
+                to_diag.append(best_ext)
+            for entry, cand in to_diag:
+                png_path = diag_root / f"{_safe_slug(name)}__{_safe_slug(entry['recipe'])}.png"
+                entry["diagnostics"] = _diagnose_candidate_views(
+                    cand, v1_nodes, target_idx, part, obs_views, transform, out_png=png_path
+                )
 
         winner_entry, winner_cand = next(((e, c) for e, c in scored if e["accepted"]), (None, None))
         if winner_cand is not None:

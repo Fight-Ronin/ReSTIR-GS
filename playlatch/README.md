@@ -26,6 +26,8 @@ For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capt
 
 To fill small depth gaps and apply six Taubin smoothing iterations, run `python -m playlatch freeze "$raw" "$work/frozen-completed" --complete-holes --smooth 6`. Both options also work independently with ARKitScenes, TUM or Polycam. Either option activates missing-face color recovery. The optional `completion` entry in `freeze.json` counts synthesized triangles before simplification and recovered or fallback colors on the final mesh.
 
+To bake calibrated multi-view RGB observations into an embedded PNG texture atlas instead of per-triangle vertex colors, add `--textured` (and optionally `--texture-size 2048`) to `export-room` across ARKitScenes, TUM or Polycam. Textured exports preserve `room_transfer`, authored material overrides, collision shapes and all four preview styles.
+
 In a freshly exported room preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
 
 `python -m playlatch open-room ROOM_DIR [--godot PATH] [--editor] [--import-only]` runs Godot's `--headless --import` before opening the preview. This builds the import cache for new `.glb` files and avoids the “No loader found” error on first launch after export or revision. Use `--editor` to author the room in Godot or `--import-only` to prepare the cache and exit. The command checks `--godot`, the `GODOT` environment variable, the checkout's `outputs/tools/Godot.app/Contents/MacOS/Godot`, then `godot` on `PATH`.
@@ -39,7 +41,7 @@ python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
 
 ## TUM RGB-D input
 
-`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room` and `upgrade-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room`, `upgrade-room` and `brief-part` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
 
 ```sh
 raw=outputs/playlatch/freiburg1-room/source/room.tgz
@@ -121,11 +123,13 @@ To inspect all hypotheses and their total and extension free-space violation rat
 
 ```sh
 part=DiningTabletop
+python -m playlatch brief-part "$v1_glb" "$marks" "$raw" "$work/briefs" --parts "$part"
 python -m playlatch upgrade-room "$v1_glb" "$marks" "$raw" "$work/v2.glb" \
-    --parts "$part" --candidate "$part=$candidate_glb" --heal-floor --report "$work/upgrade.json"
+    --parts "$part" --candidate "$part=$candidate_glb" --heal-floor \
+    --diagnose "$work/diag" --report "$work/upgrade.json"
 ```
 
-The CLI also evaluates parametric recipes when an external candidate is supplied. Check each part's `selected_recipe` and each candidate's `accepted` field in the report. For an automatically aligned asset, `metadata.alignment` records uniform scale, yaw about capture-world up, capture-world translation in metres, and whether the fit used a supporting floor.
+`brief-part` exports a structured 3D metric brief (`<part>_brief.json`, including surface-normal decomposition, facing frame, floor height and parametric baseline scores) and a multi-view contact sheet (`<part>_views.png`) for agentic or external modeling. Passing `--diagnose DIR` to `upgrade-room` writes per-candidate red/green/cyan verification strips and 3D free-space violation centroids even when a candidate is rejected. The CLI also evaluates parametric recipes when an external candidate is supplied. Check each part's `selected_recipe` and each candidate's `accepted` field in the report. For an automatically aligned asset, `metadata.alignment` records uniform scale, yaw about capture-world up, capture-world translation in metres, and whether the fit used a supporting floor.
 
 ## Publish a room revision
 
@@ -143,6 +147,8 @@ The edit file maps source selection names to changes. This example colors the ta
 `material_path` accepts a Godot resource path or a path relative to the installed room. An RGBA edit adjusts a per-part copy of the finish. Omit `--edits` to replay the authored material override and translation for each selected part. Supplied fields take precedence over the corresponding authored values.
 
 The JSON result names the content-hashed transfer report and gives the publication decision. A blocked part leaves the active layout intact and returns exit status 1. Use `--allow-blocked` to inspect the revision in Godot with blocked edits suppressed. Press **C** in the preview to confirm pending split displacements. Reopening the same GLB restores the decision. A changed GLB requires a fresh confirmation. [Godot workflow](../examples/arkit_room/README.md)
+
+For native Blender editing, install [PlayLatch Room Bridge](../examples/blender_addon/playlatch_bridge.py) via **Edit → Preferences → Add-ons → Install from Disk** to import the installed `room-*.glb`, inspect or tag `part_id` properties, export `v2.glb` with glTF extras intact, and publish revisions directly back to Godot. [Blender add-on guide](../examples/blender_addon/README.md)
 
 ## Verification
 
@@ -163,5 +169,6 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | `adapters/polycam.py` | Polycam Raw and Nerfstudio `transforms.json` reader, calibration and room commands |
 | `reference/` | Fit selections for captures 41069021 and 42445991 |
 | `../examples/arkit_room/` | Godot room templates used by the exporter |
+| `../examples/blender_addon/` | Single-file Blender 4.x / 5.3 companion add-on for editing and publishing rooms |
 | `checks/` | Smoke runner, room review and Blender/Godot transfer benchmark |
 | `tests/` | CLI, core, adapter and Godot package tests |

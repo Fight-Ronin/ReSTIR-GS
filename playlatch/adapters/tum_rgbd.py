@@ -276,7 +276,7 @@ def _room_inputs(frozen):
     return mesh, route
 
 
-def _export_command(frozen, raw_dir, output, selection, repair, overlay=None):
+def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *, textured=False, texture_size=2048):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output), "--format", "tum"]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -284,6 +284,10 @@ def _export_command(frozen, raw_dir, output, selection, repair, overlay=None):
         command.append("--repair")
     if overlay is not None:
         command.extend(["--overlay", str(overlay)])
+    if textured:
+        command.append("--textured")
+    if textured or texture_size != 2048:
+        command.extend(["--texture-size", str(texture_size)])
     return command
 
 
@@ -318,14 +322,16 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
             pass
 
 
-def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None):
+def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048):
     frozen = Path(frozen)
     with TUMSource(raw_dir) as source:
         lock = _verify_lock(frozen, source)
         mesh, route = _room_inputs(frozen)
         marks = json.loads(Path(selection).read_text()) if selection else dict(capture=source.capture_id)
-        command = _export_command(frozen, raw_dir, output, selection, repair, overlay)
+        command = _export_command(frozen, raw_dir, output, selection, repair, overlay,
+                                  textured=textured, texture_size=texture_size)
         result = room_export.export(mesh, route, source, marks, output, template=TEMPLATE, room_prefix=ROOM_PREFIX,
+                                    textured=textured, texture_size=texture_size,
                                     room_label="TUM RGB-D room", repair=repair, overlay=overlay, command=command)
     return dict(result, mesh_sha256=lock["artifacts"]["mesh.npz"])
 
@@ -344,8 +350,14 @@ def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_
 
 
 def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False,
-                 extra_candidates=None, overlay=None):
+                 extra_candidates=None, overlay=None, diagnose_dir=None):
     with TUMSource(raw_dir) as source:
         return room_upgrade.upgrade_room(v1_glb, selection_path, source, output_glb,
                                          part_names=part_names, heal_floor=heal_floor,
-                                         extra_candidates=extra_candidates, overlay=overlay)
+                                         extra_candidates=extra_candidates, overlay=overlay,
+                                         diagnose_dir=diagnose_dir)
+
+
+def brief_part(v1_glb, selection_path, raw_dir, output_dir, *, part_names=None):
+    with TUMSource(raw_dir) as source:
+        return room_upgrade.build_part_brief(v1_glb, selection_path, source, output_dir, part_names=part_names)

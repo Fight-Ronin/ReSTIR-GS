@@ -1,5 +1,6 @@
 """Select visible parts, fit measured planar patches and publish an editable room."""
 from dataclasses import dataclass
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .capture import CaptureSource, backproject
-from .glb import append_array, digest, load_glb, save_glb, srgb_to_linear
+from .glb import append_array, append_bytes, digest, load_glb, save_glb, srgb_to_linear
 from .room_package import publish_room
 from .room_transfer import match_room
 from .visibility import depth_buffer
@@ -306,7 +307,7 @@ def room_overlay(parts, marks, source: CaptureSource, allowed, *, draw_row=overl
     return rows
 
 
-def write_mesh(path, parts, capture_to_gltf):
+def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None):
     doc = dict(asset={"version": "2.0", "generator": "PlayLatch"}, scene=0, scenes=[dict(nodes=[0])],
                nodes=[dict(name="RoomGeometry", children=[], extras={})], meshes=[], buffers=[{}], bufferViews=[], accessors=[],
                materials=[dict(name="Captured finish", doubleSided=True,
@@ -315,7 +316,16 @@ def write_mesh(path, parts, capture_to_gltf):
     normal_transform = np.linalg.inv(linear)
     reverse_winding = np.linalg.det(linear) < 0
     binary = bytearray()
-    for part in parts:
+    if atlas_rgb is not None:
+        if uv_per_part is None or len(uv_per_part) != len(parts):
+            raise ValueError("Expected corner UVs for each textured part")
+        png = BytesIO()
+        Image.fromarray(atlas_rgb).save(png, format="PNG")
+        doc["images"] = [dict(bufferView=append_bytes(doc, binary, png.getvalue()), mimeType="image/png")]
+        doc["samplers"] = [dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)]
+        doc["textures"] = [dict(source=0, sampler=0)]
+        doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = dict(index=0)
+    for i, part in enumerate(parts):
         extras = {"part_id": part.name}
         if part.visual_only:
             extras["visual_only"] = True
@@ -330,9 +340,16 @@ def write_mesh(path, parts, capture_to_gltf):
         normals = part.normals @ normal_transform
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
         normal = np.repeat(normals, 3, axis=0).astype("<f4")
-        color = np.repeat(srgb_to_linear(part.colors), 3, axis=0).astype("<f4")
         attrs = {semantic: append_array(doc, binary, data, "VEC3", 5126, 34962)
-                 for semantic, data in (("POSITION", tri), ("NORMAL", normal), ("COLOR_0", color))}
+                 for semantic, data in (("POSITION", tri), ("NORMAL", normal))}
+        if atlas_rgb is None:
+            color = np.repeat(srgb_to_linear(part.colors), 3, axis=0).astype("<f4")
+            attrs["COLOR_0"] = append_array(doc, binary, color, "VEC3", 5126, 34962)
+        else:
+            uv = np.asarray(uv_per_part[i], dtype="<f4").reshape(len(faces), 3, 2)
+            if reverse_winding:
+                uv = uv[:, ::-1]
+            attrs["TEXCOORD_0"] = append_array(doc, binary, uv.reshape(-1, 2), "VEC2", 5126, 34962)
         doc["accessors"][attrs["POSITION"]].update(min=tri.min(axis=0).tolist(), max=tri.max(axis=0).tolist())
         node["mesh"] = len(doc["meshes"])
         doc["meshes"].append(dict(name=part.name, primitives=[dict(attributes=attrs, material=0)]))
@@ -411,7 +428,7 @@ def room_readme(marks, repair, material_note, parts, command=(), room_label="Pla
 
 def export(mesh, route, source: CaptureSource, selection, output, *, template, repair=False,
            overlay=None, room_prefix=None, command=(), seed_material=None, view_aliases=None,
-           room_label="PlayLatch room"):
+           room_label="PlayLatch room", textured=False, texture_size=2048):
     """Publish an in-memory mesh and calibrated route using caller-supplied Godot templates.
 
     route contains time, world_to_cam, k, size and fit_stamps. Only fit_stamps
@@ -461,7 +478,15 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
         material_note = seed_material(staged, output, parts) if seed_material else None
         readme = staged / "README.md"
         readme.write_text(room_readme(marks, repair, material_note, parts, command, room_label))
-        write_mesh(gen / "room.glb", parts, transform)
+        bake_stats = None
+        atlas = uvs = None
+        if textured:
+            from .texture_bake import bake_atlas, pack_uv_atlas
+
+            uvs, packing = pack_uv_atlas(parts, texture_size=texture_size)
+            atlas, bake_stats = bake_atlas(parts, uvs, source, route["fit_stamps"],
+                                           texture_size=texture_size, packing=packing)
+        write_mesh(gen / "room.glb", parts, transform, atlas_rgb=atlas, uv_per_part=uvs)
         model = versioned(gen / "room.glb")
         shutil.copyfile(template / "room_collision.gd", gen / "collision.gd")
         collision = versioned(gen / "collision.gd")
@@ -486,19 +511,21 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
             sync_meta = f'metadata/playlatch_sync = "{sync_name}"\n'
         finishes = "".join(f'\n[node name="{part.name}" parent="RoomGeometry" index="{i}"]\n'
                            'material_override = SubResource("captured")\n'
-                           for i, part in enumerate(parts) if len(part.faces) and not part.editable_material)
+                           for i, part in enumerate(parts)
+                           if not textured and len(part.faces) and not part.editable_material)
+        captured = '' if textured else '''[sub_resource type="StandardMaterial3D" id="captured"]
+cull_mode = 2
+vertex_color_use_as_albedo = true
+roughness = 1.0
+
+'''
         room_id = f"{room_prefix}-{marks['capture']}" if room_prefix else "playlatch-room"
         (gen / "layout.tscn").write_text(f'''[gd_scene format=3]
 [ext_resource type="PackedScene" path="{model}" id="mesh"]
 [ext_resource type="Resource" path="{cameras}" id="route"]
 [ext_resource type="Script" path="{collision}" id="collision"]
 
-[sub_resource type="StandardMaterial3D" id="captured"]
-cull_mode = 2
-vertex_color_use_as_albedo = true
-roughness = 1.0
-
-[node name="RoomGeometry" instance=ExtResource("mesh")]
+{captured}[node name="RoomGeometry" instance=ExtResource("mesh")]
 script = ExtResource("collision")
 metadata/playlatch_room = {json.dumps(room_id, ensure_ascii=False)}
 metadata/playlatch_capture = {json.dumps(marks["capture"])}
@@ -514,10 +541,13 @@ metadata/playlatch_capture = {json.dumps(marks["capture"])}
         if overlay_rows is not None:
             overlay.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(preview, overlay)
-    return dict(glb=model, frames=len(rows),
-                faces={part.name: len(part.faces) for part in parts},
-                part_bounds={part.name: part_bounds(part, transform) for part in parts if len(part.faces)},
-                export_s=round(perf_counter()-started, 3))
+    result = dict(glb=model, frames=len(rows),
+                  faces={part.name: len(part.faces) for part in parts},
+                  part_bounds={part.name: part_bounds(part, transform) for part in parts if len(part.faces)},
+                  export_s=round(perf_counter()-started, 3))
+    if textured:
+        result["texture_bake"] = bake_stats
+    return result
 
 
 def _layout_string(layout, field):

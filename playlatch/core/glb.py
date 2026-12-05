@@ -28,9 +28,16 @@ def array(doc, binary, index):
     acc = doc["accessors"][index]
     view = doc["bufferViews"][acc["bufferView"]]
     dtype = {5123: "<u2", 5125: "<u4", 5126: "<f4"}[acc["componentType"]]
-    dim = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[acc["type"]]
+    dim = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
     return np.frombuffer(binary, dtype, acc["count"]*dim,
                          view.get("byteOffset", 0)+acc.get("byteOffset", 0)).reshape(-1, dim).copy()
+
+
+def append_bytes(doc, binary, payload):
+    binary.extend(bytes(-len(binary) % 4))
+    doc["bufferViews"].append(dict(buffer=0, byteOffset=len(binary), byteLength=len(payload)))
+    binary.extend(payload)
+    return len(doc["bufferViews"]) - 1
 
 
 def append_array(doc, binary, values, kind, component, target):
