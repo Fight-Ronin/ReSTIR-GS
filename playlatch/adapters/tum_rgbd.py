@@ -236,15 +236,16 @@ def sample_trajectory(source, *, max_seconds=None):
     return [times[start], times[stop]], stamps[fit_sample], route
 
 
-def freeze(folder, output, *, max_seconds=None, complete_holes=False, smooth_iters=0):
+def freeze(folder, output, *, max_seconds=None, complete_holes=False, complete_planes=False, smooth_iters=0):
     output = Path(output)
     if (output / "freeze.json").exists():
         raise FileExistsError("Use a fresh output directory to preserve the recorded prediction")
     with TUMSource(folder) as source:
         interval, fit, route = sample_trajectory(source, max_seconds=max_seconds)
         views = [source.observation(t) for t in fit]
+        extra = dict(complete_planes=True) if complete_planes else {}
         return reconstruct.freeze_route(views, route, interval, output, source.raw_hashes(),
-                                        complete_holes=complete_holes, smooth_iters=smooth_iters)
+                                        complete_holes=complete_holes, smooth_iters=smooth_iters, **extra)
 
 
 def _verify_lock(frozen, source):
@@ -276,7 +277,8 @@ def _room_inputs(frozen):
     return mesh, route
 
 
-def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *, textured=False, texture_size=2048):
+def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *, textured=False, texture_size=2048,
+                    exposure_align=False, inpaint_unbaked=False):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output), "--format", "tum"]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -288,6 +290,10 @@ def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *,
         command.append("--textured")
     if textured or texture_size != 2048:
         command.extend(["--texture-size", str(texture_size)])
+    if exposure_align:
+        command.append("--exposure-align")
+    if inpaint_unbaked:
+        command.append("--inpaint-unbaked")
     return command
 
 
@@ -322,16 +328,19 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
             pass
 
 
-def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048):
+def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048,
+           exposure_align=False, inpaint_unbaked=False):
     frozen = Path(frozen)
     with TUMSource(raw_dir) as source:
         lock = _verify_lock(frozen, source)
         mesh, route = _room_inputs(frozen)
         marks = json.loads(Path(selection).read_text()) if selection else dict(capture=source.capture_id)
         command = _export_command(frozen, raw_dir, output, selection, repair, overlay,
-                                  textured=textured, texture_size=texture_size)
+                                  textured=textured, texture_size=texture_size,
+                                  exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked)
         result = room_export.export(mesh, route, source, marks, output, template=TEMPLATE, room_prefix=ROOM_PREFIX,
                                     textured=textured, texture_size=texture_size,
+                                    exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
                                     room_label="TUM RGB-D room", repair=repair, overlay=overlay, command=command)
     return dict(result, mesh_sha256=lock["artifacts"]["mesh.npz"])
 

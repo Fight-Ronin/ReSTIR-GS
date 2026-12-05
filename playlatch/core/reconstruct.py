@@ -334,7 +334,7 @@ def write_json(path, obj):
 
 
 def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=None,
-                 complete_holes=False, smooth_iters=0):
+                 complete_holes=False, complete_planes=False, smooth_iters=0):
     """Freeze fit-only geometry and predictions from held-out camera calibration."""
     from fast_simplification import simplify
 
@@ -352,13 +352,17 @@ def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=No
     print("Fit-camera checks", [(round(c["time_s"][0], 1), c["tracks"], c["median_px"])
                                 for c in checks if not c["passed"]], flush=True)
     completion = None
-    if complete_holes or smooth_iters > 0:
+    if complete_holes or complete_planes or smooth_iters > 0:
         v, f, provenance = fuse_depth(views, method="cubes", complete_holes=complete_holes,
-                                      smooth_iters=smooth_iters, return_provenance=True)
+                                      complete_planes=complete_planes, smooth_iters=smooth_iters,
+                                      return_provenance=True)
         # Face provenance belongs to the extracted surface, before decimation.
-        completion = dict(complete_holes=complete_holes, smooth_iters=smooth_iters,
+        completion = dict(complete_holes=complete_holes, complete_planes=complete_planes,
+                          smooth_iters=smooth_iters,
                           synthesized_faces=int(provenance["synthesized"].sum()),
-                          filled_voxels=provenance["filled_voxels"], measured_voxels=provenance["measured_voxels"],
+                          filled_voxels=provenance["filled_voxels"],
+                          plane_filled_voxels=provenance["plane_filled_voxels"],
+                          measured_voxels=provenance["measured_voxels"],
                           free_space_voxels=provenance["free_space_voxels"])
     else:
         v, f = fuse_depth(views, method="cubes")

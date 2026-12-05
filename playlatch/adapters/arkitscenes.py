@@ -159,7 +159,7 @@ def sample_trajectory(raw):
     return [float(start), float(end)], [dict(zip(names, map(np.stack, zip(*r)))) for r in (fit, route)]
 
 
-def freeze(folder, output, *, complete_holes=False, smooth_iters=0):
+def freeze(folder, output, *, complete_holes=False, complete_planes=False, smooth_iters=0):
     from playlatch.core.reconstruct import freeze_route
 
     if (output / "freeze.json").exists():
@@ -170,8 +170,9 @@ def freeze(folder, output, *, complete_holes=False, smooth_iters=0):
         source = ARKitScenesSource(reader)
         views = [source.observation(t) for t in fit["stamp"]]
     raw_hashes = {p.name: digest(p) for p in sorted(folder.iterdir()) if p.suffix in (".zip", ".traj")}
+    extra = dict(complete_planes=True) if complete_planes else {}
     return freeze_route(views, route, interval, output, raw_hashes,
-                        complete_holes=complete_holes, smooth_iters=smooth_iters)
+                        complete_holes=complete_holes, smooth_iters=smooth_iters, **extra)
 
 
 def score(folder, output, ffmpeg):
@@ -244,7 +245,8 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
             pass
 
 
-def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048):
+def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048,
+           exposure_align=False, inpaint_unbaked=False):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output)]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -256,6 +258,10 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
         command.append("--textured")
     if textured or texture_size != 2048:
         command.extend(["--texture-size", str(texture_size)])
+    if exposure_align:
+        command.append("--exposure-align")
+    if inpaint_unbaked:
+        command.append("--inpaint-unbaked")
     path = TEMPLATE / "selection.json" if selection is None else Path(selection)
     marks = normalize_legacy_selection(json.loads(path.read_text()))
     lock = verify_lock(frozen, raw_dir)
@@ -265,6 +271,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
             mesh, route, ARKitScenesSource(raw), marks, output, template=TEMPLATE, repair=repair,
             overlay=overlay, room_prefix=ROOM_PREFIX, command=command, seed_material=_seed_material,
             textured=textured, texture_size=texture_size,
+            exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
             room_label=ROOM_LABEL, view_aliases={"tabletop_view": "DiningTabletop"},
         )
     return dict(result, mesh_sha256=lock["artifacts"]["mesh.npz"])
