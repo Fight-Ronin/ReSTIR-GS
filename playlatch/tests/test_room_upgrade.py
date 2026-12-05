@@ -1,18 +1,23 @@
 """Unit tests for training-free low-poly asset upgrading and calibrated candidate scoring."""
+import base64
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from playlatch import cli
 from playlatch.core import glb, room_upgrade
-from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
+from playlatch.core.capture import InMemoryCaptureSource, ViewObservation, backproject
 from playlatch.core.glb import load_glb
 from playlatch.core.room_transfer import MeshNode, match_room, mesh_nodes, project_scene
 
@@ -111,6 +116,80 @@ def write_canonical_asset(path, gltf_triangles):
     pos, norm, col, idx, _ = room_upgrade._triangles_to_gltf_buffers(rotated, colors, np.eye(4), np.zeros(3))
     prim = room_upgrade._append_primitive(doc, binary, pos, norm, col, idx, None)
     doc["meshes"] = [dict(primitives=[prim])]
+    glb.save_glb(path, doc, binary)
+    return path
+
+
+def _embed_texture(doc, binary, pixels, name):
+    stream = BytesIO()
+    Image.fromarray(np.asarray(pixels, np.uint8)).save(stream, format="PNG")
+    view = glb.append_bytes(doc, binary, stream.getvalue())
+    images = doc.setdefault("images", [])
+    images.append(dict(name=name, bufferView=view, mimeType="image/png"))
+    textures = doc.setdefault("textures", [])
+    textures.append(dict(source=len(images) - 1, sampler=0))
+    return len(textures) - 1
+
+
+def _image_bytes(doc, binary, texture):
+    image = doc["images"][doc["textures"][texture]["source"]]
+    if "uri" in image:
+        return base64.b64decode(image["uri"].split(",", 1)[1])
+    view = doc["bufferViews"][image["bufferView"]]
+    start = view.get("byteOffset", 0)
+    return bytes(binary[start:start + view["byteLength"]])
+
+
+def _write_pbr_table(path, top, legs):
+    """Two indexed surfaces in a normalized, quarter-turned, nested glTF scene."""
+    points = np.concatenate((top, legs)).reshape(-1, 3)
+    center = (points.max(0) + points.min(0)) / 2
+    size = np.ptp(points, axis=0).max()
+    translation = np.array([.08, .12, -.20])
+    scale = np.array([-2., .75, 1.25])
+    doc = dict(asset=dict(version="2.0"), scene=1, scenes=[dict(nodes=[3]), dict(nodes=[0])],
+               nodes=[dict(children=[1, 2], translation=translation.tolist()),
+                      dict(mesh=0, scale=scale.tolist()), dict(mesh=0, extras=dict(visual_only=True)),
+                      dict(mesh=0, translation=[100, 50, 20])],
+               samplers=[dict(wrapS=33071, wrapT=10497, magFilter=9729)],
+               meshes=[dict(primitives=[])], accessors=[], bufferViews=[], buffers=[{}])
+    binary = bytearray()
+    checker = np.indices((8, 8)).sum(axis=0) % 2
+    base = _embed_texture(doc, binary, np.where(checker[:, :, None], [151, 91, 54], [75, 33, 21]), "Grain")
+    normal = _embed_texture(doc, binary, np.where(checker[:, :, None], [144, 128, 254], [112, 128, 254]), "Bump")
+    doc["materials"] = [
+        dict(name="Grain", pbrMetallicRoughness=dict(baseColorTexture=dict(index=base),
+             baseColorFactor=[.95, .8, .7, 1.], metallicFactor=.1, roughnessFactor=.35),
+             normalTexture=dict(index=normal, scale=.75), doubleSided=True),
+        dict(name="Metal", pbrMetallicRoughness=dict(baseColorFactor=[.1, .1, .12, 1.],
+                                                    metallicFactor=.8, roughnessFactor=.25)),
+    ]
+    for material, surface in enumerate((top, legs)):
+        rotated = ((surface - center) / size) @ np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+        local = (rotated - translation) / scale
+        # A reflected instance has the opposite local winding.
+        pos, indices = np.unique(local[:, [0, 2, 1]].reshape(-1, 3).astype("<f4"), axis=0, return_inverse=True)
+        attr = dict(POSITION=glb.append_array(doc, binary, pos, "VEC3", 5126, 34962))
+        doc["accessors"][attr["POSITION"]].update(min=pos.min(0).tolist(), max=pos.max(0).tolist())
+        if material == 0:
+            normals = pos - pos.mean(0)
+            normals[:, 1] += 1
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+            attr["NORMAL"] = glb.append_array(doc, binary, normals, "VEC3", 5126, 34962)
+            tangents = np.cross(normals, [0, 0, 1])
+            tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
+            tangent = np.column_stack((tangents, np.ones(len(pos)))).astype("<f4")
+            attr["TANGENT"] = glb.append_array(doc, binary, tangent, "VEC4", 5126, 34962)
+            uv = (pos[:, [0, 2]] - pos[:, [0, 2]].min(0)) / np.ptp(pos[:, [0, 2]], axis=0)
+            uv = np.rint(uv * 65535).astype("<u2")
+            packed = np.column_stack((uv, uv[:, ::-1]))
+            uv0 = glb.append_array(doc, binary, packed, "VEC2", 5123, 34962)
+            doc["bufferViews"][-1]["byteStride"] = 8
+            doc["accessors"][uv0]["normalized"] = True
+            doc["accessors"].append(dict(doc["accessors"][uv0], byteOffset=4))
+            attr.update(TEXCOORD_0=uv0, TEXCOORD_1=uv0 + 1)
+        idx = glb.append_array(doc, binary, indices.ravel().astype("<u4"), "SCALAR", 5125, 34963)
+        doc["meshes"][0]["primitives"].append(dict(attributes=attr, indices=idx, material=material))
     glb.save_glb(path, doc, binary)
     return path
 
@@ -261,6 +340,17 @@ class RoomUpgradeTests(unittest.TestCase):
                 col = glb.append_array(doc, binary, packed, f"VEC{width}", component, 34962)
                 doc["accessors"][col].update(byteOffset=4, normalized=component != 5126)
                 doc["bufferViews"][-1]["byteStride"] = packed.strides[0]
+                # The final color (including alpha) exists only in the sparse overlay.
+                view = doc["bufferViews"][-1]
+                last_offset = view["byteOffset"] + 3 * packed.strides[0] + 4
+                byte_count = width * packed.itemsize
+                payload = bytes(binary[last_offset:last_offset + byte_count])
+                binary[last_offset:last_offset + byte_count] = bytes(byte_count)
+                row = glb.append_bytes(doc, binary, bytes([3]))
+                value = glb.append_bytes(doc, binary, payload)
+                doc["accessors"][col]["sparse"] = dict(count=1, indices=dict(bufferView=row, componentType=5121),
+                                                       values=dict(bufferView=value))
+                doc["nodes"][0]["scale"] = [-1, 1, 1]
                 colored = dict(attributes=dict(POSITION=pos, COLOR_0=col), indices=idx, mode=6, material=0)
                 plain = dict(attributes=dict(POSITION=pos), mode=5, material=0)
                 doc["meshes"] = [dict(primitives=[colored, plain])]
@@ -270,6 +360,21 @@ class RoomUpgradeTests(unittest.TestCase):
                 np.testing.assert_array_equal(candidate.rgb, [[156, 156, 156], [156, 213, 213],
                                                               [255, 0, 255], [255, 0, 255]])
                 self.assertEqual(candidate.rgb.dtype, np.uint8)
+
+                candidate.metadata["alignment"] = dict(M_gltf=np.eye(4).tolist())
+                out = dict(bufferViews=[], accessors=[], materials=[])
+                out_bin = bytearray()
+                fan, strip = room_upgrade._merge_candidate(out, out_bin, candidate, np.zeros(3), None)
+                self.assertEqual(out["materials"][fan["material"]], doc["materials"][0])
+                self.assertEqual(fan["material"], strip["material"])
+                mirrored_vertices = vertices * [-1, 1, 1]
+                for prim, corners in ((fan, [2, 1, 0, 2, 3, 1]), (strip, [0, 2, 1, 2, 3, 1])):
+                    self.assertEqual(prim["mode"], 4)
+                    np.testing.assert_array_equal(glb.array(out, out_bin, prim["attributes"]["POSITION"]),
+                                                  mirrored_vertices[corners])
+                actual = glb.array(out, out_bin, fan["attributes"]["COLOR_0"])
+                expected = packed[:, pad:pad + width].astype(float) / maximum
+                np.testing.assert_allclose(actual, expected[[2, 1, 0, 2, 3, 1]])
 
     def canonical_table_fixture(self):
         center = np.array([1.6, 0.7])
@@ -311,6 +416,134 @@ class RoomUpgradeTests(unittest.TestCase):
         np.testing.assert_allclose(colors[:2], glb.srgb_to_linear(np.array([[42, 115, 210], [192, 75, 32]])))
         self.assertEqual(match_room(v2, selection, source, v1_glb=v1)["parts"][0]["source_backed"]["status"],
                          "matched_unique")
+
+    def test_textured_candidate_hierarchy_materials_and_transfer(self):
+        source, selection, tf, v1, table = self.canonical_table_fixture()
+        room, room_bin = load_glb(v1)
+        room["samplers"] = [dict(wrapS=10497)]
+        atlas = _embed_texture(room, room_bin, [[[21, 180, 93]]], "RoomAtlas")
+        room["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = dict(index=atlas)
+        for mesh in room["meshes"]:
+            attrs = mesh["primitives"][0]["attributes"]
+            count = room["accessors"][attrs["POSITION"]]["count"]
+            attrs["TEXCOORD_0"] = glb.append_array(room, room_bin, np.zeros((count, 2), "<f4"), "VEC2", 5126, 34962)
+        glb.save_glb(v1, room, room_bin)
+
+        tri = table @ tf[:3, :3].T
+        asset = _write_pbr_table(self.work / "studio.glb", tri[:12], tri[12:])
+        src, src_bin = load_glb(asset)
+        # An embedded data URI and shared textureInfo references exercise both image storage paths.
+        image = src["images"][1]
+        image["uri"] = "data:image/png;base64," + base64.b64encode(_image_bytes(src, src_bin, 1)).decode()
+        del image["bufferView"]
+        src_mat = src["materials"][0]
+        src_mat["pbrMetallicRoughness"]["metallicRoughnessTexture"] = dict(index=0, texCoord=1)
+        src_mat.update(occlusionTexture=dict(index=0, strength=.6), emissiveTexture=dict(index=1),
+                       emissiveFactor=[.2, .3, .4], alphaMode="MASK", alphaCutoff=.4)
+        src["extensionsUsed"] = ["KHR_texture_transform"]
+        src_mat["pbrMetallicRoughness"]["baseColorTexture"]["extensions"] = {
+            "KHR_texture_transform": dict(offset=[.15, .35], scale=[.6, .8])}
+        glb.save_glb(asset, src, src_bin)
+        v2 = self.work / "v2.glb"
+        result = room_upgrade.upgrade_room(v1, selection, source, v2, extra_candidates={"Table": [asset]})
+        part, = result["parts"]
+        winner = next(c for c in part["candidates"] if c["recipe"] == part["selected_recipe"])
+        align = winner["metadata"]["alignment"]
+        self.assertEqual((winner["metadata"]["source_glb"], align["mode"]), (str(asset), "auto_sim3"))
+
+        doc, binary = load_glb(v2)
+        for key in ("materials", "textures", "images", "samplers", "meshes"):
+            self.assertEqual(doc[key][0], room[key][0])
+        self.assertEqual(_image_bytes(doc, binary, atlas), _image_bytes(room, room_bin, atlas))
+        node = doc["nodes"][2]
+        top, legs = doc["meshes"][node["mesh"]]["primitives"]
+        self.assertNotEqual(top["material"], legs["material"])
+        mat = doc["materials"][top["material"]]
+        self.assertEqual(doc["materials"][legs["material"]], src["materials"][1])
+        pbr = mat["pbrMetallicRoughness"]
+        self.assertEqual((pbr["roughnessFactor"], pbr["metallicFactor"]), (.35, .1))
+        self.assertEqual(pbr["baseColorFactor"], [.95, .8, .7, 1.])
+        self.assertTrue(mat["doubleSided"])
+        self.assertEqual(mat["normalTexture"]["scale"], .75)
+        for idx, ref in enumerate((pbr["baseColorTexture"]["index"], mat["normalTexture"]["index"])):
+            self.assertNotEqual(ref, atlas)
+            payload = _image_bytes(doc, binary, ref)
+            expected = _image_bytes(src, src_bin, idx)
+            self.assertEqual(payload, expected)
+            np.testing.assert_array_equal(Image.open(BytesIO(payload)), Image.open(BytesIO(expected)))
+            self.assertEqual(doc["samplers"][doc["textures"][ref]["sampler"]], src["samplers"][0])
+
+        base = pbr["baseColorTexture"]["index"]
+        normal = mat["normalTexture"]["index"]
+        self.assertEqual(mat["emissiveTexture"]["index"], normal)
+        self.assertEqual(mat["emissiveFactor"], [.2, .3, .4])
+        self.assertEqual(mat["occlusionTexture"], dict(index=base, strength=.6))
+        self.assertEqual(pbr["metallicRoughnessTexture"], dict(index=base, texCoord=1))
+        self.assertEqual((mat["alphaMode"], mat["alphaCutoff"]), ("MASK", .4))
+        self.assertIn("KHR_texture_transform", doc["extensionsUsed"])
+        self.assertEqual(pbr["baseColorTexture"]["extensions"],
+                         src_mat["pbrMetallicRoughness"]["baseColorTexture"]["extensions"])
+
+        attrs = top["attributes"]
+        src_top = src["meshes"][0]["primitives"][0]
+        src_attrs = src_top["attributes"]
+        linear = np.array(align["M_gltf"])[:3, :3] @ np.diag(src["nodes"][1]["scale"])
+        raw_normals = glb.array(src, src_bin, src_attrs["NORMAL"])
+        normals = raw_normals @ np.linalg.inv(linear)
+        np.testing.assert_allclose(glb.array(doc, binary, attrs["NORMAL"]),
+                                   normals / np.linalg.norm(normals, axis=1, keepdims=True), atol=1e-6)
+        tangents = glb.array(src, src_bin, src_attrs["TANGENT"])[:, :3] @ linear.T
+        tangent = glb.array(doc, binary, attrs["TANGENT"])
+        np.testing.assert_allclose(tangent[:, :3], tangents / np.linalg.norm(tangents, axis=1, keepdims=True), atol=1e-6)
+        np.testing.assert_array_equal(tangent[:, 3], -1)
+        pos = glb.array(src, src_bin, src_attrs["POSITION"])
+        uv = pos[:, [0, 2]]
+        uv = np.rint((uv - uv.min(0)) / np.ptp(uv, axis=0) * 65535) / 65535
+        np.testing.assert_allclose(glb.array(doc, binary, attrs["TEXCOORD_0"]), uv)
+        np.testing.assert_allclose(glb.array(doc, binary, attrs["TEXCOORD_1"]), uv[:, ::-1])
+        indices = glb.array(src, src_bin, src_top["indices"]).reshape(-1, 3)
+        np.testing.assert_array_equal(glb.array(doc, binary, top["indices"]).reshape(-1, 3), indices[:, [0, 2, 1]])
+        leg_attrs = legs["attributes"]
+        a, b, c = glb.array(doc, binary, leg_attrs["POSITION"]).reshape(-1, 3, 3).transpose(1, 0, 2)
+        flat = np.cross(b - a, c - a)
+        flat /= np.linalg.norm(flat, axis=1, keepdims=True)
+        np.testing.assert_allclose(glb.array(doc, binary, leg_attrs["NORMAL"]), flat.repeat(3, axis=0), atol=1e-6)
+
+        candidates = room_upgrade.align_external_candidate(room_upgrade.load_candidate_glb(asset, tf),
+            mesh_nodes(room, room_bin, tf)[1], mesh_nodes(room, room_bin, tf)[0], selection["parts"][0], tf)
+        aligned = next(c.triangles for c in candidates if c.recipe == part["selected_recipe"])
+        actual = mesh_nodes(doc, binary, tf)[1].triangles
+        np.testing.assert_allclose(actual, aligned[:, [0, 2, 1]], atol=2e-7)
+        lo, hi = (aligned @ tf[:3, :3].T).reshape(-1, 3).min(0), (aligned @ tf[:3, :3].T).reshape(-1, 3).max(0)
+        np.testing.assert_allclose(node["translation"], [(lo[0]+hi[0])/2, lo[1], (lo[2]+hi[2])/2], atol=1e-7)
+        self.assertEqual(match_room(v2, selection, source, v1_glb=v1)["parts"][0]["source_backed"]["status"],
+                         "matched_unique")
+
+    def test_calibrated_floor_patch_color(self):
+        source, selection, tf, v1, _ = self.canonical_table_fixture()
+        floor_rgb = [18, 219, 173]
+        for stamp in source.registered_stamps():
+            obs = source.observation(stamp)
+            floor = (obs.depth_m > 0) & (obs.rgb == 180).all(axis=2)
+            y, x = np.nonzero(floor)
+            points = backproject(np.column_stack((x, y)), obs.depth_m[y, x], obs.k, obs.world_to_cam)
+            nearby = (np.abs(points[:, :2] - [1.6, .7]) < [1.2, .75]).all(axis=1)
+            obs.rgb[floor] = [26, 19, 122]
+            obs.rgb[y[nearby], x[nearby]] = floor_rgb
+            # The first view sees a differently colored foreground occluder.
+            if stamp == 0:
+                obs.depth_m[floor] -= .35
+                obs.rgb[floor] = [255, 0, 0]
+        v2 = self.work / "v2.glb"
+        report = room_upgrade.upgrade_room(v1, selection, source, v2, heal_floor=True)
+        self.assertEqual(report["healed_floor_faces"], 2)
+        doc, binary = load_glb(v2)
+        patch = doc["meshes"][doc["nodes"][1]["mesh"]]["primitives"][-1]
+        rgb = room_upgrade._srgb_bytes(glb.array(doc, binary, patch["attributes"]["COLOR_0"])[:, :3])
+        np.testing.assert_array_equal(rgb, np.tile(floor_rgb, (6, 1)))
+        shell = mesh_nodes(doc, binary, tf)[0]
+        self.assertEqual(room_upgrade._sample_floor_color(shell.triangles[-2:], shell, [(0, source.observation(0))]),
+                         (165, 148, 126))
 
     def test_canonical_obstruction_rejected_in_every_pose(self):
         source, selection, tf, v1, table = self.canonical_table_fixture()
@@ -481,6 +714,124 @@ class RoomUpgradeTests(unittest.TestCase):
         self.assertEqual(mats[vc_idx]["name"], "PlayLatchVertexColor")
         self.assertNotIn("baseColorTexture", mats[vc_idx]["pbrMetallicRoughness"])
         self.assertEqual(sum(1 for m in mats if m.get("name") == "PlayLatchVertexColor"), 1)
+
+
+class CapturedPbrUpgradeTests(unittest.TestCase):
+    def test_textured_revision_in_godot(self):
+        from scipy.spatial import ConvexHull
+
+        from playlatch.tests.test_texture_bake import MARKS, TRIAL, export_cli
+
+        if not (TRIAL / "raw/lowres_depth.zip").is_file() or not (TRIAL / "first/freeze.json").is_file():
+            self.skipTest("Requires frozen 41069021 capture and raw RGB-D")
+        try:
+            godot = cli.godot_executable(None)
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        work = Path(self.enterContext(TemporaryDirectory(prefix="playlatch-pbr-test-")))
+        room = work / "room"
+        result = export_cli(TRIAL / "first", TRIAL / "raw", room, "--textured", "--texture-size", "512",
+                            "--selection", str(MARKS))
+        v1 = room / "generated" / result["glb"]
+        doc, binary = load_glb(v1)
+        shell, tabletop = mesh_nodes(doc, binary, np.eye(4))
+
+        points = np.unique(tabletop.triangles.reshape(-1, 3), axis=0)
+        outline = points[ConvexHull(points[:, [0, 2]]).vertices]
+        center = outline.mean(0)
+        # Close the measured tabletop footprint into a thin slab on a central post.
+        upper = outline.copy()
+        upper[:, 1] = np.percentile(points[:, 1], 90)
+        lower = upper - [0, .035, 0]
+        rim = np.vstack((upper, lower))
+        top = room_upgrade._orient_outward(rim[ConvexHull(rim).simplices])
+        floor = np.percentile(shell.triangles[:, :, 1], 1)
+        support = room_upgrade._make_box_local(center[[0, 2]], .04, .04, *np.eye(2), floor, lower[0, 1])
+        candidate = _write_pbr_table(work / "pbr-table.glb", top, support[:, ::-1, [0, 2, 1]])
+        v2 = work / "v2.glb"
+        with redirect_stdout(StringIO()) as output:
+            rc = cli.main(["upgrade-room", str(v1), str(MARKS), str(TRIAL / "raw"), str(v2),
+                           "--parts", "DiningTabletop", "--candidate", f"DiningTabletop={candidate}", "--heal-floor"])
+        self.assertEqual(rc, 0)
+        upgrade = json.loads(output.getvalue())
+        part, = upgrade["parts"]
+        self.assertTrue(part["selected_recipe"].startswith("external:pbr-table@"), part)
+        self.assertEqual(upgrade["healed_floor_faces"], 2)
+        with redirect_stdout(StringIO()) as output:
+            rc = cli.main(["revise-room", str(room), str(v2), str(MARKS), str(TRIAL / "raw")])
+        revision = json.loads(output.getvalue())
+        self.assertEqual((rc, revision["published"]), (0, True), revision)
+        match, = json.loads((room / revision["manifest"]).read_text())["parts"]
+        self.assertEqual(match["source_backed"]["status"], "matched_unique")
+        revised, revised_bin = load_glb(room / "generated" / revision["glb"])
+        self.assertEqual(_image_bytes(revised, revised_bin, 0), _image_bytes(doc, binary, 0))
+        shell_mesh = revised["meshes"][revised["nodes"][shell.index]["mesh"]]
+        heal_attr = shell_mesh["primitives"][-1]["attributes"]["COLOR_0"]
+        heal_rgb = room_upgrade._srgb_bytes(glb.array(revised, revised_bin, heal_attr)[0, :3]).tolist()
+        winner = next(c for c in part["candidates"] if c["recipe"] == part["selected_recipe"])
+        print(f"41069021 v1={result['glb']} v2={revision['glb']} bytes={v2.stat().st_size} "
+              f"recipe={part['selected_recipe']} faces={part['v2_faces']} score={winner['score']} "
+              f"depth_agree={winner['depth_agree_ratio']} free_space={winner['tot_fs_violation_ratio']} "
+              f"healed_faces=2 patch_srgb={heal_rgb} matched_unique")
+
+        home = work / "home"
+        editor = home / "Library/Application Support/Godot"
+        editor.mkdir(parents=True)
+        env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CACHE_HOME=str(home / "cache"),
+                   XDG_DATA_HOME=str(home / "data"), XDG_CONFIG_HOME=str(home / "config"))
+        if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+            (editor / "editor_settings-4.7.tres").write_text(
+                '[gd_resource type="EditorSettings" format=3]\n\n[resource]\n'
+                'network/tls/editor_tls_certificates = "/etc/ssl/cert.pem"\n')
+            (room / "override.cfg").write_text('[network]\ntls/certificate_bundle_override="/etc/ssl/cert.pem"\n')
+
+        def engine(*args):
+            proc = subprocess.run([godot, "--headless", "--path", room, "--log-file", work / "engine.log", *args],
+                                  cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertNotIn("ERROR:", proc.stdout)
+            return proc.stdout
+
+        version = engine("--version").strip()
+        self.assertIn("4.7.2", version)
+        engine("--import")
+        script = work / "verify.gd"
+        script.write_text('''extends SceneTree
+
+func _initialize():
+    call_deferred("verify")
+
+func verify():
+    var layout = load("res://generated/layout.tscn").instantiate()
+    root.add_child(layout)
+    await process_frame
+    var geometry = layout.get_node("Geometry/Revision")
+    var shell = geometry.find_child("RoomShell", true, false)
+    var table = geometry.find_child("DiningTabletop", true, false)
+    assert(shell.get_active_material(0).albedo_texture.get_size() == Vector2(512, 512))
+    assert(table.mesh.get_surface_count() == 2)
+    var wood = table.get_active_material(0)
+    var metal = table.get_active_material(1)
+    assert(wood.albedo_texture.get_size() == Vector2(8, 8))
+    assert(wood.normal_enabled and wood.normal_texture.get_size() == Vector2(8, 8))
+    assert(is_equal_approx(wood.roughness, 0.35) and is_equal_approx(wood.metallic, 0.1))
+    assert(is_equal_approx(metal.roughness, 0.25) and is_equal_approx(metal.metallic, 0.8))
+    layout.free()
+    var authored = load("res://room.tscn").instantiate()
+    root.add_child(authored)
+    await process_frame
+    geometry = authored.get_node("Geometry/Revision")
+    table = geometry.find_child("DiningTabletop", true, false)
+    shell = geometry.find_child("RoomShell", true, false)
+    assert(shell.get_active_material(0).albedo_texture.get_size() == Vector2(512, 512))
+    assert(table.mesh.surface_get_material(0).albedo_texture.get_size() == Vector2(8, 8))
+    print("PBR_REVISION_OK shell=512x512 tabletop=8x8 normal=8x8 surfaces=2 authored_room=loaded")
+    quit()
+''')
+        log = engine("--script", script, "--quit-after", "240")
+        marker, = [line for line in log.splitlines() if line.startswith("PBR_REVISION_OK")]
+        print(f"Godot {version} headless import and runtime, 0 errors. {marker}")
 
 
 if __name__ == "__main__":

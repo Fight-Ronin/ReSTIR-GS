@@ -7,6 +7,7 @@ meshes can be supplied via extra_candidates and ranked with the exact same verif
 """
 import copy
 from dataclasses import dataclass, replace
+from functools import cache
 import json
 from pathlib import Path
 from time import perf_counter
@@ -17,11 +18,11 @@ from PIL import Image, ImageDraw
 from scipy.spatial import cKDTree
 
 from .capture import CaptureSource, backproject
-from .glb import append_array, digest, load_glb, save_glb, srgb_to_linear
+from .glb import append_array, append_bytes, digest, load_glb, save_glb, srgb_to_linear
 from .room_transfer import (
-    _accessor,
     _reference,
     _sample_observing_views,
+    _transform,
     _verify_completion_freespace,
     decide_part,
     mesh_nodes,
@@ -45,50 +46,80 @@ def _srgb_bytes(linear):
     return np.rint(srgb * 255).astype(np.uint8)
 
 
-def _color_buffer(doc, binary, accessor, count, width, dtype):
+def _accessor_rows(doc, binary, accessor, count, width, dtype):
     view = doc["bufferViews"][accessor["bufferView"]]
     return np.ndarray((count, width), dtype, buffer=binary,
                       offset=view.get("byteOffset", 0) + accessor.get("byteOffset", 0),
                       strides=(view.get("byteStride", width * dtype.itemsize), dtype.itemsize))
 
 
-def _vertex_colors(doc, binary, acc):
-    dtype = np.dtype({5121: "u1", 5123: "<u2", 5126: "<f4"}[acc["componentType"]])
-    width = {"VEC3": 3, "VEC4": 4}[acc["type"]]
+def _candidate_array(doc, binary, index):
+    """Read a mesh accessor, including interleaved base data and sparse overrides."""
+    acc = doc["accessors"][index]
+    dtype = np.dtype({5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2",
+                      5125: "<u4", 5126: "<f4"}[acc["componentType"]])
+    width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
     if "bufferView" in acc:
-        colors = _color_buffer(doc, binary, acc, acc["count"], width, dtype)
+        values = _accessor_rows(doc, binary, acc, acc["count"], width, dtype)
     else:
-        colors = np.zeros((acc["count"], width), dtype)
+        values = np.zeros((acc["count"], width), dtype)
     if "sparse" in acc:
         sparse = acc["sparse"]
         indices = sparse["indices"]
         index_type = np.dtype({5121: "u1", 5123: "<u2", 5125: "<u4"}[indices["componentType"]])
-        rows = _color_buffer(doc, binary, indices, sparse["count"], 1, index_type).ravel()
-        colors = colors.copy()
-        colors[rows] = _color_buffer(doc, binary, sparse["values"], sparse["count"], width, dtype)
-    return colors[:, :3]
+        rows = _accessor_rows(doc, binary, indices, sparse["count"], 1, index_type).ravel()
+        values = values.copy()
+        values[rows] = _accessor_rows(doc, binary, sparse["values"], sparse["count"], width, dtype)
+    if acc.get("normalized"):
+        values = np.maximum(values.astype(float) / np.iinfo(dtype).max, -1.)
+    return values
 
 
-def _primitive_colors(doc, binary, prim, default_rgb):
+def _candidate_primitives(doc, binary):
+    """Use mesh_nodes' active-scene, physical-node and node-index ordering for both passes."""
+    instances = []
+
+    def visit(index, parent):
+        node = doc["nodes"][index]
+        extras = node.get("extras")
+        if isinstance(extras, dict) and extras.get("visual_only") is True:
+            return
+        world = parent @ _transform(node)
+        if "mesh" in node:
+            instances.append((index, world, node["mesh"]))
+        for child in node.get("children", []):
+            visit(child, world)
+
+    for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
+        visit(root, np.eye(4))
+    for _, world, mesh in sorted(instances, key=lambda item: item[0]):
+        for prim in doc["meshes"][mesh]["primitives"]:
+            mode = prim.get("mode", 4)
+            if mode < 4:
+                continue
+            positions = _candidate_array(doc, binary, prim["attributes"]["POSITION"])
+            indices = (_candidate_array(doc, binary, prim["indices"]).ravel()
+                       if "indices" in prim else np.arange(len(positions)))
+            if mode == 4:
+                faces = indices.reshape(-1, 3)
+            elif mode == 5:
+                faces = np.column_stack((indices[:-2], indices[1:-1], indices[2:]))
+                faces[1::2] = faces[1::2, [1, 0, 2]]
+            elif mode == 6:
+                faces = np.column_stack((np.full_like(indices[2:], indices[0]), indices[1:-1], indices[2:]))
+            else:
+                raise ValueError(f"Unsupported primitive mode {mode}")
+            if len(faces):
+                yield world, prim, positions, faces
+
+
+def _primitive_colors(doc, binary, prim, faces, default_rgb):
     attrs = prim["attributes"]
-    indices = (_accessor(doc, binary, prim["indices"]).ravel() if "indices" in prim
-               else np.arange(doc["accessors"][attrs["POSITION"]]["count"]))
-    mode = prim.get("mode", 4)
-    if mode == 4:
-        faces = indices.reshape(-1, 3)
-    else:
-        # Winding alternates on strips, but has no effect on the mean color.
-        first = indices[:-2] if mode == 5 else np.repeat(indices[:1], max(0, len(indices) - 2))
-        faces = np.column_stack((first, indices[1:-1], indices[2:]))
     if "COLOR_0" in attrs:
-        acc = doc["accessors"][attrs["COLOR_0"]]
-        colors = _vertex_colors(doc, binary, acc)
-        linear = colors[faces].mean(axis=1)
-        if colors.dtype.kind == "u":
-            if not acc.get("normalized"):
-                raise ValueError("Integer vertex colors must be normalized")
-            linear /= np.iinfo(colors.dtype).max
-        return _srgb_bytes(linear)
+        colors = _candidate_array(doc, binary, attrs["COLOR_0"])
+        if colors.dtype.kind != "f":
+            raise ValueError("Integer vertex colors must be normalized")
+        return _srgb_bytes(colors[faces, :3].mean(axis=1))
 
     rgb = default_rgb
     if "material" in prim:
@@ -104,19 +135,19 @@ def load_candidate_glb(path, capture_to_gltf, *, recipe=None, default_rgb=(205, 
     """Load an external GLB (from Blender bpy, an agent, or a 3D model) as an UpgradeCandidate."""
     path = Path(path)
     doc, binary = load_glb(path)
-    nodes = mesh_nodes(doc, binary, capture_to_gltf)
-    if not nodes:
+    tris, colors = [], []
+    to_capture = np.linalg.inv(capture_to_gltf)
+    for world, prim, positions, faces in _candidate_primitives(doc, binary):
+        transform = to_capture @ world
+        vertices = positions @ transform[:3, :3].T + transform[:3, 3]
+        tris.append(vertices[faces])
+        colors.append(_primitive_colors(doc, binary, prim, faces, default_rgb))
+    if not tris:
         raise ValueError(f"External candidate GLB contains no physical triangles: {path}")
-    tris = np.concatenate([n.triangles for n in nodes], axis=0)
-    colors = np.concatenate([
-        _primitive_colors(doc, binary, prim, default_rgb)
-        for n in nodes for prim in doc["meshes"][doc["nodes"][n.index]["mesh"]]["primitives"]
-        if prim.get("mode", 4) >= 4
-    ])
     return UpgradeCandidate(
         recipe=recipe or f"external:{path.stem}",
-        triangles=tris,
-        rgb=colors,
+        triangles=np.concatenate(tris),
+        rgb=np.concatenate(colors),
         is_floor_standing=is_floor_standing,
         is_completed_3d=is_completed_3d,
         metadata=dict(source_glb=str(path)),
@@ -338,7 +369,7 @@ def align_external_candidate(candidate, v1_node, shell_node, part, capture_to_gl
     transforms = []
     if ref_diag > 0 and 0.45 <= src_diag / ref_diag <= 2.2 and np.linalg.norm(delta) <= 0.6 * ref_diag:
         identity = dict(mode="original", scale=1., yaw_deg=0., translation_m=[0., 0., 0.],
-                        grounded=False)
+                        grounded=False, M_gltf=np.eye(4).tolist())
         candidates.append(replace(candidate, metadata={**(candidate.metadata or {}), "alignment": identity}))
         transforms.append(np.array([1., 1., 0., 0., 0., 0.]))
 
@@ -382,11 +413,16 @@ def align_external_candidate(candidate, v1_node, shell_node, part, capture_to_gl
             if any(np.allclose(key, old, rtol=0, atol=1e-5) for old in transforms):
                 continue
             transforms.append(key)
-            aligned = local * scale
-            aligned[:, :2] = aligned[:, :2] @ _yaw_matrix(yaw).T
-            world = _to_world(aligned + shift, basis).reshape(-1, 3, 3)
+            local_rotation = np.eye(3)
+            local_rotation[:2, :2] = _yaw_matrix(yaw)
+            sim3 = np.eye(4)
+            sim3[:3, :3] = basis.T @ local_rotation @ basis * scale
+            sim3[:3, 3] = _to_world(shift, basis)
+            world = candidate.triangles @ sim3[:3, :3].T + sim3[:3, 3]
+            aligned_gltf = capture_to_gltf @ sim3 @ np.linalg.inv(capture_to_gltf)
             alignment = dict(mode="auto_sim3", scale=float(scale), yaw_deg=float(np.rad2deg(yaw)),
-                             translation_m=_to_world(shift, basis).tolist(), grounded=bool(grounded))
+                             translation_m=sim3[:3, 3].tolist(), grounded=bool(grounded),
+                             M_gltf=aligned_gltf.tolist())
             candidates.append(replace(candidate, recipe=f"{candidate.recipe}@yaw{quarter * 90}-{fit}",
                                       triangles=world, is_floor_standing=grounded,
                                       metadata={**(candidate.metadata or {}), "alignment": alignment}))
@@ -634,18 +670,18 @@ def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, re
     )
 
 
+def _bottom_center(triangles):
+    lo, hi = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
+    return np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
+
+
 def _triangles_to_gltf_buffers(tris_capture, rgb_u8, capture_to_gltf, pivot_gltf=None):
     """Convert capture-world (F, 3, 3) triangles into glTF flat-shaded buffers + optional local pivot."""
     tf = np.asarray(capture_to_gltf, float)
     rot, trans = tf[:3, :3], tf[:3, 3]
     tris_gltf = tris_capture @ rot.T + trans
     if pivot_gltf is None:
-        # Place clean game-asset pivot at bottom center in glTF Y-up space
-        pivot_gltf = np.array([
-            0.5 * (tris_gltf[:, :, 0].min() + tris_gltf[:, :, 0].max()),
-            tris_gltf[:, :, 1].min(),
-            0.5 * (tris_gltf[:, :, 2].min() + tris_gltf[:, :, 2].max()),
-        ], dtype=float)
+        pivot_gltf = _bottom_center(tris_gltf)
     local_tris = tris_gltf - pivot_gltf
     a, b, c = local_tris[:, 0], local_tris[:, 1], local_tris[:, 2]
     normals = np.cross(b - a, c - a)
@@ -673,7 +709,6 @@ def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
     xy = up_local[:, :2]
     obb_center, obb_w, obb_h, ax_x, ax_y = _fit_obb_2d(xy)
 
-    # Sample local floor color or neutral floor patch geometry slightly below z_floor
     # Expand footprint slightly by 6 cm to seal scan seams around pedestal/legs.
     patch_local = _make_box_local(
         obb_center, obb_w + 0.12, obb_h + 0.12, ax_x, ax_y,
@@ -682,6 +717,28 @@ def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
     # Keep only the top two upward-facing triangles so it adds 2 clean walkable faces
     top_tris = patch_local[2:4]
     return _to_world(top_tris, basis)
+
+
+def _sample_floor_color(patch_tris, shell_node, obs_views, fallback=(165, 148, 126)):
+    """Project a five-centimetre band around the rectangular patch onto registered RGB-D."""
+    corners = np.vstack((patch_tris[0], patch_tris[1, 2]))
+    edges = np.roll(corners, -1, axis=0) - corners
+    outward = _unit_vectors(np.cross(edges, np.cross(edges[0], edges[1])))
+    outer = corners + .05 * (outward + np.roll(outward, 1, axis=0))
+    following = np.roll(corners, -1, axis=0)
+    outer_following = np.roll(outer, -1, axis=0)
+    ring = np.concatenate((np.stack((corners, following, outer_following), axis=1),
+                           np.stack((corners, outer_following, outer), axis=1)))
+    ring_node = replace(shell_node, triangles=ring)
+    samples = []
+    for _, obs in obs_views:
+        depth, face, _ = project_scene([ring_node], obs.k, obs.world_to_cam, obs.depth_m.shape)
+        valid = (face >= 0) & (obs.depth_m > 0) & (np.abs(depth - obs.depth_m) <= .10)
+        if valid.any():
+            samples.append(obs.rgb[valid])
+    if not samples:
+        return fallback
+    return tuple(int(round(c)) for c in np.median(np.concatenate(samples), axis=0))
 
 
 def _vertex_color_material(doc, preferred_idx):
@@ -713,6 +770,105 @@ def _append_primitive(doc, binary, pos, norm, col, idx, material_idx):
     if material_idx is not None:
         prim["material"] = material_idx
     return prim
+
+
+def _copy_candidate_materials(src, src_bin, dst, dst_bin):
+    """Return a material importer with one resource map per source GLB."""
+    def declare_extensions(obj):
+        for name in obj.get("extensions", {}):
+            for key in ("extensionsUsed", "extensionsRequired"):
+                if name in src.get(key, []) and name not in dst.setdefault(key, []):
+                    dst[key].append(name)
+
+    @cache
+    def resource(kind, index):
+        obj = copy.deepcopy(src[kind][index])
+        declare_extensions(obj)
+        if kind == "images" and "bufferView" in obj:
+            view = src["bufferViews"][obj["bufferView"]]
+            start = view.get("byteOffset", 0)
+            obj["bufferView"] = append_bytes(dst, dst_bin, src_bin[start:start + view["byteLength"]])
+        elif kind == "textures":
+            for source in (obj, *obj.get("extensions", {}).values()):
+                if "source" in source:
+                    source["source"] = resource("images", source["source"])
+            if "sampler" in obj:
+                obj["sampler"] = resource("samplers", obj["sampler"])
+        elif kind == "materials":
+            remap_texture_info(obj)
+        entries = dst.setdefault(kind, [])
+        entries.append(obj)
+        return len(entries) - 1
+
+    def remap_texture_info(obj):
+        declare_extensions(obj)
+        for key, value in obj.items():
+            if key == "extras" or not isinstance(value, dict):
+                continue
+            if key.endswith("Texture") and "index" in value:
+                value["index"] = resource("textures", value["index"])
+            remap_texture_info(value)
+
+    return lambda index: resource("materials", index)
+
+
+def _unit_vectors(values, fallback=(0., 1., 0.)):
+    lengths = np.linalg.norm(values, axis=1, keepdims=True)
+    unit = values / np.where(lengths > 0, lengths, 1.)
+    unit[lengths[:, 0] == 0] = fallback
+    return unit
+
+
+def _merge_candidate(doc, binary, candidate, pivot, orig_mat):
+    src, src_bin = load_glb(Path(candidate.metadata["source_glb"]))
+    alignment = np.array(candidate.metadata["alignment"]["M_gltf"])
+    alignment[:3, 3] -= pivot
+    import_material = _copy_candidate_materials(src, src_bin, doc, binary)
+    primitives = []
+    for world, source, positions, faces in _candidate_primitives(src, src_bin):
+        transform = alignment @ world
+        linear = transform[:3, :3]
+        determinant = np.linalg.det(linear)
+        mirrored = determinant < 0
+        if mirrored:
+            faces = faces[:, [0, 2, 1]]
+        attributes = {"POSITION": positions @ linear.T + transform[:3, 3]}
+        for name, index in source["attributes"].items():
+            if name == "NORMAL":
+                normals = _candidate_array(src, src_bin, index)
+                if determinant:
+                    normals = normals @ np.linalg.inv(linear)
+                else:
+                    # For zero scale the cofactor matrix still maps oriented surface areas.
+                    cofactors = np.cross(linear[[1, 2, 0]], linear[[2, 0, 1]])
+                    normals = normals @ cofactors.T
+                attributes[name] = _unit_vectors(normals)
+            elif name == "TANGENT":
+                tangent = _candidate_array(src, src_bin, index)
+                xyz = _unit_vectors(tangent[:, :3] @ linear.T, fallback=(1., 0., 0.))
+                attributes[name] = np.column_stack((xyz, -tangent[:, 3] if mirrored else tangent[:, 3]))
+            elif name.startswith(("TEXCOORD_", "COLOR_")):
+                attributes[name] = _candidate_array(src, src_bin, index)
+        if "NORMAL" not in attributes:
+            # Discontinuous face normals require a separate vertex at each corner.
+            attributes = {k: v[faces.ravel()] for k, v in attributes.items()}
+            a, b, c = attributes["POSITION"].reshape(-1, 3, 3).transpose(1, 0, 2)
+            attributes["NORMAL"] = np.repeat(_unit_vectors(np.cross(b - a, c - a)), 3, axis=0)
+            faces = np.arange(faces.size)
+        prim = dict(attributes={}, mode=4)
+        for name, values in attributes.items():
+            values = values.astype("<f4", copy=False)
+            index = append_array(doc, binary, values, f"VEC{values.shape[1]}", 5126, 34962)
+            prim["attributes"][name] = index
+            if name == "POSITION":
+                doc["accessors"][index].update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
+        prim["indices"] = append_array(doc, binary, faces.ravel().astype("<u4"), "SCALAR", 5125, 34963)
+        if "material" in source:
+            prim["material"] = import_material(source["material"])
+        elif "COLOR_0" in attributes:
+            prim["material"] = _vertex_color_material(doc, orig_mat)
+        primitives.append(prim)
+    return primitives
 
 
 def _render_upgrade_overlay(v2_glb, selection, source: CaptureSource, upgraded_names, out_png, capture_to_gltf):
@@ -1107,6 +1263,7 @@ def upgrade_room(
     part_reports = []
     upgraded_names = set()
     floor_patches_tris = []
+    floor_colors = []
 
     for part in selected_parts:
         name = part["name"]
@@ -1153,13 +1310,19 @@ def upgrade_room(
             node_idx = v1_node.index
             orig_mesh_idx = out_doc["nodes"][node_idx]["mesh"]
             orig_mat = out_doc["meshes"][orig_mesh_idx]["primitives"][0].get("material")
-            mat_idx = _vertex_color_material(out_doc, orig_mat)
-            pos, norm, col, idx, pivot_gltf = _triangles_to_gltf_buffers(
-                winner_cand.triangles, winner_cand.rgb, transform
-            )
-            prim = _append_primitive(out_doc, out_binary, pos, norm, col, idx, mat_idx)
+            source_glb = (winner_cand.metadata or {}).get("source_glb")
+            if source_glb and Path(source_glb).is_file():
+                aligned = winner_cand.triangles @ transform[:3, :3].T + transform[:3, 3]
+                pivot_gltf = _bottom_center(aligned)
+                primitives = _merge_candidate(out_doc, out_binary, winner_cand, pivot_gltf, orig_mat)
+            else:
+                mat_idx = _vertex_color_material(out_doc, orig_mat)
+                pos, norm, col, idx, pivot_gltf = _triangles_to_gltf_buffers(
+                    winner_cand.triangles, winner_cand.rgb, transform
+                )
+                primitives = [_append_primitive(out_doc, out_binary, pos, norm, col, idx, mat_idx)]
             new_mesh_idx = len(out_doc["meshes"])
-            out_doc["meshes"].append(dict(name=f"{name}_{winner_cand.recipe}", primitives=[prim]))
+            out_doc["meshes"].append(dict(name=f"{name}_{winner_cand.recipe}", primitives=primitives))
             out_doc["nodes"][node_idx]["mesh"] = new_mesh_idx
             # Clear matrix if present and place clean base-center local pivot
             out_doc["nodes"][node_idx].pop("matrix", None)
@@ -1168,7 +1331,9 @@ def upgrade_room(
             out_doc["nodes"][node_idx].pop("scale", None)
             upgraded_names.add(name)
             if heal_floor and winner_cand.is_floor_standing and shell_node is not None:
-                floor_patches_tris.append(_heal_floor_under_part(shell_node, winner_cand.triangles, transform))
+                patch = _heal_floor_under_part(shell_node, winner_cand.triangles, transform)
+                floor_patches_tris.append(patch)
+                floor_colors.extend([_sample_floor_color(patch, shell_node, obs_views)] * len(patch))
 
         part_reports.append(dict(
             name=name,
@@ -1188,7 +1353,7 @@ def upgrade_room(
         patch_tris = np.concatenate(floor_patches_tris)
         # Keep RoomShell's existing origin (0, 0, 0)
         pos, norm, col, idx, _ = _triangles_to_gltf_buffers(
-            patch_tris, (165, 148, 126), transform, pivot_gltf=np.zeros(3)
+            patch_tris, floor_colors, transform, pivot_gltf=np.zeros(3)
         )
         prim = _append_primitive(out_doc, out_binary, pos, norm, col, idx, shell_mat)
         out_doc["meshes"][shell_mesh_idx]["primitives"].append(prim)
