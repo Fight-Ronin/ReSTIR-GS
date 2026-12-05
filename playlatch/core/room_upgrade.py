@@ -684,6 +684,24 @@ def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
     return _to_world(top_tris, basis)
 
 
+def _vertex_color_material(doc, preferred_idx):
+    """Return preferred_idx if untextured, else reuse/create a matte vertex-color material."""
+    materials = doc.setdefault("materials", [])
+    if preferred_idx is not None and 0 <= preferred_idx < len(materials):
+        pbr = materials[preferred_idx].get("pbrMetallicRoughness", {})
+        if "baseColorTexture" not in pbr:
+            return preferred_idx
+    for idx, mat in enumerate(materials):
+        if mat.get("name") == "PlayLatchVertexColor":
+            return idx
+    materials.append(dict(
+        name="PlayLatchVertexColor",
+        pbrMetallicRoughness=dict(baseColorFactor=[1.0, 1.0, 1.0, 1.0], metallicFactor=0.0, roughnessFactor=0.82),
+        doubleSided=True,
+    ))
+    return len(materials) - 1
+
+
 def _append_primitive(doc, binary, pos, norm, col, idx, material_idx):
     p_acc = append_array(doc, binary, pos, "VEC3", 5126, 34962)
     doc["accessors"][p_acc]["min"] = pos.min(axis=0).tolist()
@@ -1134,7 +1152,8 @@ def upgrade_room(
         if winner_cand is not None:
             node_idx = v1_node.index
             orig_mesh_idx = out_doc["nodes"][node_idx]["mesh"]
-            mat_idx = out_doc["meshes"][orig_mesh_idx]["primitives"][0].get("material")
+            orig_mat = out_doc["meshes"][orig_mesh_idx]["primitives"][0].get("material")
+            mat_idx = _vertex_color_material(out_doc, orig_mat)
             pos, norm, col, idx, pivot_gltf = _triangles_to_gltf_buffers(
                 winner_cand.triangles, winner_cand.rgb, transform
             )
@@ -1165,7 +1184,7 @@ def upgrade_room(
     if floor_patches_tris and shell_node is not None:
         shell_gltf_idx = shell_node.index
         shell_mesh_idx = out_doc["nodes"][shell_gltf_idx]["mesh"]
-        shell_mat = out_doc["meshes"][shell_mesh_idx]["primitives"][0].get("material")
+        shell_mat = _vertex_color_material(out_doc, out_doc["meshes"][shell_mesh_idx]["primitives"][0].get("material"))
         patch_tris = np.concatenate(floor_patches_tris)
         # Keep RoomShell's existing origin (0, 0, 0)
         pos, norm, col, idx, _ = _triangles_to_gltf_buffers(

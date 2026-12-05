@@ -450,6 +450,38 @@ class RoomUpgradeTests(unittest.TestCase):
             overlay=None, diagnose_dir=Path("diag_out"),
         )
 
+    def test_textured_v1_upgrade_and_floor_heal_use_untextured_vertex_color_material(self):
+        source, selection, tf, v1, _ = self.canonical_table_fixture()
+        doc, binary = load_glb(v1)
+        doc["materials"] = [dict(
+            name="BakedAtlas",
+            pbrMetallicRoughness=dict(baseColorFactor=[1.0, 1.0, 1.0, 1.0], baseColorTexture=dict(index=0)),
+        )]
+        for mesh in doc["meshes"]:
+            for prim in mesh["primitives"]:
+                prim["material"] = 0
+        v1_tex = self.work / "v1_textured.glb"
+        glb.save_glb(v1_tex, doc, binary)
+
+        v2 = self.work / "v2_textured.glb"
+        report = room_upgrade.upgrade_room(v1_tex, selection, source, v2, heal_floor=True)
+        self.assertEqual(report["upgraded_parts"], ["Table"])
+        self.assertEqual(report["healed_floor_faces"], 2)
+
+        out_doc, _ = load_glb(v2)
+        mats = out_doc["materials"]
+        shell_prims = out_doc["meshes"][out_doc["nodes"][1]["mesh"]]["primitives"]
+        table_prim = out_doc["meshes"][out_doc["nodes"][2]["mesh"]]["primitives"][0]
+        self.assertEqual(shell_prims[0]["material"], 0)
+        self.assertIn("baseColorTexture", mats[0]["pbrMetallicRoughness"])
+        self.assertEqual(len(shell_prims), 2)
+        vc_idx = table_prim["material"]
+        self.assertNotEqual(vc_idx, 0)
+        self.assertEqual(shell_prims[1]["material"], vc_idx)
+        self.assertEqual(mats[vc_idx]["name"], "PlayLatchVertexColor")
+        self.assertNotIn("baseColorTexture", mats[vc_idx]["pbrMetallicRoughness"])
+        self.assertEqual(sum(1 for m in mats if m.get("name") == "PlayLatchVertexColor"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
