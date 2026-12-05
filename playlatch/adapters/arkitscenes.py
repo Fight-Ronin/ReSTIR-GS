@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import cv2
 import numpy as np
 
-from playlatch.core import room_export, room_transfer
+from playlatch.core import room_export, room_transfer, room_upgrade
 from playlatch.core.capture import ViewObservation
 
 
@@ -81,9 +81,18 @@ class ARKitScenesSource:
     def __init__(self, reader: CaptureReader, *, filter_confidence=True):
         self.reader = reader
         self.filter_confidence = filter_confidence
+        self._posed_stamps = None
 
     def registered_stamps(self):
-        return self.reader.registered
+        if self._posed_stamps is None:
+            traj = self.reader.trajectory[:, 0]
+            reg = self.reader.registered
+            idx = np.searchsorted(traj, reg)
+            left = np.clip(idx - 1, 0, len(traj) - 1)
+            right = np.clip(idx, 0, len(traj) - 1)
+            err = np.minimum(np.abs(traj[left] - reg), np.abs(traj[right] - reg))
+            self._posed_stamps = reg[err <= 0.002]
+        return self._posed_stamps
 
     def observation(self, stamp):
         raw = self.reader
@@ -278,4 +287,13 @@ def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_
             room_dir, v2_glb, marks, ARKitScenesSource(reader, filter_confidence=False), edits,
             allow_blocked=allow_blocked, repair_store_path=repair_store_path,
             template=TEMPLATE, room_prefix=ROOM_PREFIX,
+        )
+
+
+def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False, overlay=None):
+    marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
+    with CaptureReader(Path(raw_dir)) as reader:
+        return room_upgrade.upgrade_room(
+            v1_glb, marks, ARKitScenesSource(reader, filter_confidence=False), output_glb,
+            part_names=part_names, heal_floor=heal_floor, overlay=overlay,
         )

@@ -1,15 +1,123 @@
 """Calibrated in-memory adversaries for room edit transfer."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
 
 from playlatch.adapters.arkitscenes import ARKIT_TO_GLTF, selection_parts
-from playlatch.core.room_transfer import MeshNode, decide_part, mesh_nodes, project_scene
+from playlatch.core import glb, room_export
+from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
+from playlatch.core.room_transfer import MeshNode, decide_part, match_room, mesh_nodes, project_scene
 
 
 def quad(x0, x1, y0=-0.5, y1=0.5, z=2.0):
     points = np.array([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]])
     return points[[[0, 1, 2], [0, 2, 3]]]
+
+
+class RelocationTests(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(TemporaryDirectory()))
+        self.v1, self.v2 = work / "reference.glb", work / "revision.glb"
+        view = ViewObservation(0, (65, 65), RoomTransferTests.k, np.eye(4),
+                               np.zeros((65, 65, 3)), np.full((65, 65), 2.))
+        self.source = InMemoryCaptureSource([view])
+        self.mark = dict(name="Desk", fit_stamp=0, outline=[[26, 27], [38, 27], [38, 37], [26, 37]])
+        self.selection = dict(capture="studio", parts=[self.mark])
+        self.desk = quad(-.3, .3, -.25, .25)
+        self.write_reference([("Desk", self.desk)])
+        self.doc, self.binary = glb.load_glb(self.v1)
+        self.target = self.doc["nodes"][1]
+        self.target["name"] = "RevisionMesh"
+        del self.target["extras"]["part_id"]
+        angle = np.deg2rad(35)
+        self.target.update(translation=[.8, 0, 0], rotation=[0, np.sin(angle / 2), 0, np.cos(angle / 2)])
+
+    def write_reference(self, meshes):
+        parts = []
+        for name, tri in meshes:
+            faces = np.arange(tri.size // 3).reshape(-1, 3)
+            normals = np.tile([0., 0., 1.], (len(faces), 1))
+            colors = np.full((len(faces), 3), 127, np.uint8)
+            parts.append(room_export.MeshPart(name, tri.reshape(-1, 3), faces, normals, colors))
+        room_export.write_mesh(self.v1, parts, np.eye(4))
+
+    def decisions(self, *, reference=True, edits=None):
+        glb.save_glb(self.v2, self.doc, self.binary)
+        manifest = match_room(self.v2, self.selection, self.source, edits, v1_glb=self.v1 if reference else None)
+        return [p["source_backed"] for p in manifest["parts"]]
+
+    def test_moved_renamed_part_recovers_rigid_pose(self):
+        decision, = self.decisions()
+        self.assertEqual((decision["status"], decision["blocked"], decision["recipients"]),
+                         ("matched_relocated", False, [1]))
+        self.assertTrue(decision["translation_requires_confirmation"])
+        fit = decision["relocation"]
+        np.testing.assert_allclose(fit["translation_m"], [.8, 0, 0], atol=1e-7)
+        self.assertAlmostEqual(fit["rotation_deg"], 35)
+        self.assertEqual((fit["inlier_12"], fit["inlier_21"], fit["runner_up_gap"]), (1., 1., 1.))
+        self.assertLess(fit["rms_m"], 1e-7)
+        self.assertEqual(self.decisions(reference=False)[0]["status"], "unresolved")
+
+    def test_identical_moved_instances_are_ambiguous(self):
+        self.doc["nodes"].append(dict(self.target, translation=[2., 1., 0.]))
+        self.doc["nodes"][0]["children"].append(2)
+        decision, = self.decisions()
+        self.assertEqual((decision["status"], decision["recipients"]), ("unresolved", []))
+
+    def test_moved_merge_fails_area_or_full_extent_filter(self):
+        # Also try a small remote fragment: its area alone is plausible.
+        for extra in (quad(-5., 5., -5., 5., 3.), quad(8., 8.01, 0., .01, 3.)):
+            with self.subTest(extra=extra[0, 0].tolist()):
+                part = self.target.copy()
+                self.write_reference([("Desk", self.desk), ("Background", extra)])
+                self.doc, self.binary = glb.load_glb(self.v1)
+                self.target = self.doc["nodes"][1] = part
+                primitives = self.doc["meshes"][self.doc["nodes"][2].pop("mesh")]["primitives"]
+                self.doc["meshes"][0]["primitives"].extend(primitives)
+                decision, = self.decisions()
+                self.assertIn(decision["status"], ("unresolved", "rejected_overscope"))
+                self.assertTrue(decision["blocked"])
+                self.assertEqual(decision["recipients"], [])
+
+    def test_in_place_recipient_reserved_even_when_only_missing_part_edited(self):
+        self.write_reference([("Desk", self.desk), ("Twin", self.desk + [1., 0., 0.])])
+        self.doc, self.binary = glb.load_glb(self.v1)
+        self.doc["nodes"][1].pop("mesh")
+        self.selection["parts"].append(dict(self.mark, name="Twin",
+            outline=[[46, 27], [58, 27], [58, 37], [46, 37]]))
+        missing, twin = self.decisions()
+        self.assertEqual((missing["status"], twin["status"]), ("unresolved", "matched_unique"))
+        missing, = self.decisions(edits={"Desk": {}})
+        self.assertEqual((missing["status"], missing["recipients"]), ("unresolved", []))
+
+    def test_subthreshold_pose_with_missing_depth_stays_unresolved(self):
+        self.source.observation(0).depth_m.fill(0)
+        self.target.update(rotation=[0., 0., 0., 1.], translation=[.025, 0., 0.])
+        decision, = self.decisions()
+        self.assertEqual((decision["status"], decision["recipients"]), ("unresolved", []))
+
+    def test_minimum_translation_or_rotation_qualifies(self):
+        self.source.observation(0).depth_m.fill(0)
+        for shift, degrees in ((.05, 0.), (0., 5.)):
+            with self.subTest(shift=shift, degrees=degrees):
+                half = np.deg2rad(degrees / 2)
+                self.target.update(translation=[shift, 0., 0.], rotation=[0., 0., np.sin(half), np.cos(half)])
+                decision, = self.decisions()
+                self.assertEqual(decision["status"], "matched_relocated")
+                self.assertAlmostEqual(decision["relocation"]["rotation_deg"], degrees)
+
+    def test_reordered_stationary_symmetric_surface_stays_unresolved(self):
+        self.source.observation(0).depth_m.fill(0)
+        self.target.pop("rotation")
+        self.target.pop("translation")
+        primitive, = self.doc["meshes"][0]["primitives"]
+        # Reverse face and corner order without changing the occupied surface.
+        primitive["indices"] = glb.append_array(self.doc, self.binary, np.arange(5, -1, -1, dtype="<u2"),
+                                                "SCALAR", 5123, 34963)
+        decision, = self.decisions()
+        self.assertEqual((decision["status"], decision["recipients"]), ("unresolved", []))
 
 
 class RoomTransferTests(unittest.TestCase):
@@ -132,3 +240,51 @@ class RoomTransferTests(unittest.TestCase):
         old, = selection_parts({"tabletop": {"fit_stamp": 1.5, "outline": [[1, 1]]}})
         self.assertEqual((old["name"], old["fit_stamp"]), ("DiningTabletop", 1.5))
         self.assertEqual(selection_parts({"screen": {"fit_stamps": [1.5]}}), [])
+
+    def test_multiview_completion_accepts_pedestal_and_blocks_freespace_hallucination(self):
+        # Primary view looks along +Z at a flat tabletop at z=2.0 (thin along Z).
+        # Side view looks from (+2.0, 0, 2.5) toward (0, 0, 2.5) along -X so it sees
+        # the narrow central leg (valid) vs a bloated solid block (violates free space).
+        side_pose = np.array([[0., 0, -1, 2.5], [0, 1, 0, 0], [1, 0, 0, 2.0], [0, 0, 0, 1]])
+        # Build a clean tabletop + narrow central leg extending behind z=2.0 to z=2.8
+        leg_front = quad(-0.08, 0.08, -0.08, 0.08, 2.8)
+        leg_side = np.array([
+            [[0.08, -0.08, 2.0], [0.08, 0.08, 2.0], [0.08, 0.08, 2.8]],
+            [[0.08, -0.08, 2.0], [0.08, 0.08, 2.8], [0.08, -0.08, 2.8]],
+        ])
+        pedestal = MeshNode(7, "Desk", "Desk", np.concatenate([quad(-0.5, 0.5), leg_front, leg_side]))
+        # Build a bloated full-width drum extending from z=2.0 to z=2.8 (same XY footprint!)
+        drum_side = np.array([
+            [[0.5, -0.5, 2.0], [0.5, 0.5, 2.0], [0.5, 0.5, 2.8]],
+            [[0.5, -0.5, 2.0], [0.5, 0.5, 2.8], [0.5, -0.5, 2.8]],
+        ])
+        drum = MeshNode(7, "Desk", "Desk", np.concatenate([quad(-0.5, 0.5), quad(-0.5, 0.5, -0.5, 0.5, 2.8), drum_side]))
+
+        z_primary = np.full((65, 65), 2.0)
+        # In the side view, the camera at x=-2.0 sees the narrow pedestal at x=-0.08..+0.08 (cam_z ~= 1.92)
+        # and sees open floor/wall behind it at cam_z = 3.0 everywhere else.
+        nodes_ped = [self.shell, pedestal]
+        proj_ped_pri = project_scene(nodes_ped, self.k, np.eye(4), z_primary.shape)
+        proj_ped_side = project_scene(nodes_ped, self.k, side_pose, z_primary.shape)
+        # Synthesize ground-truth side depth matching the true narrow pedestal + background at 3.0m
+        z_side = np.where(np.isfinite(proj_ped_side[0]) & (proj_ped_side[0] < 2.9), proj_ped_side[0], 3.0)
+
+        # Single-view call (no extra_views) fails closed on out-of-bbox completion.
+        single = decide_part(nodes_ped, self.selection, z_primary, proj_ped_pri, self.reference)
+        self.assertEqual(single["status"], "rejected_overscope")
+
+        # Multi-view corroborated pedestal passes!
+        multi_ped = decide_part(nodes_ped, self.selection, z_primary, proj_ped_pri, self.reference,
+                                extra_views=[(z_primary, proj_ped_pri), (z_side, proj_ped_side)])
+        self.assertEqual((multi_ped["status"], multi_ped["recipients"]), ("matched_unique", [7]))
+        self.assertTrue(multi_ped["metrics"][-1]["completion_verified"])
+
+        # Hallucinated full-width drum violates observed free space in side view and is rejected!
+        nodes_drum = [self.shell, drum]
+        proj_drum_pri = project_scene(nodes_drum, self.k, np.eye(4), z_primary.shape)
+        proj_drum_side = project_scene(nodes_drum, self.k, side_pose, z_primary.shape)
+        multi_drum = decide_part(nodes_drum, self.selection, z_primary, proj_drum_pri, self.reference,
+                                 extra_views=[(z_primary, proj_drum_pri), (z_side, proj_drum_side)])
+        self.assertEqual((multi_drum["status"], multi_drum["recipients"]), ("rejected_overscope", []))
+        self.assertFalse(multi_drum["metrics"][-1]["completion_check"]["verified"])
+        self.assertGreater(multi_drum["metrics"][-1]["completion_check"]["ext_fs_violation_ratio"], 0.50)

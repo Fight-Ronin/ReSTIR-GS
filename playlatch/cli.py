@@ -104,6 +104,19 @@ def revise_room(args):
     return 0 if result["published"] else 1
 
 
+def upgrade_room_cmd(args):
+    result = args.adapter.upgrade_room(
+        args.v1_glb, args.selection, args.raw_dir, args.output_glb,
+        part_names=args.parts, heal_floor=args.heal_floor, overlay=args.overlay,
+    )
+    data = json.dumps(result, indent=2, allow_nan=False)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(data + "\n")
+    print(data)
+    return 0 if result["upgraded_parts"] else 1
+
+
 def check_room(args):
     from playlatch.checks.check_route_room import verify
 
@@ -180,8 +193,22 @@ def main(argv=None):
     revise.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
     revise.set_defaults(run=revise_room)
 
-    for command in (capture, assess, picker, room, transfer, revise):
-        command.add_argument("--format", choices=("auto", "arkit", "tum"), default="auto",
+    upgrade = commands.add_parser("upgrade-room", help="Upgrade rough scanned parts into verified clean low-poly v2 GLB")
+    upgrade.add_argument("v1_glb", type=Path)
+    upgrade.add_argument("selection", type=Path)
+    upgrade.add_argument("raw_dir", type=Path)
+    upgrade.add_argument("output_glb", type=Path)
+    upgrade.add_argument("--parts", nargs="+", metavar="NAME", help="Only upgrade these selected parts")
+    upgrade.add_argument("--heal-floor", action="store_true",
+                         help="Add walkable floor patches beneath floor-standing upgraded parts")
+    upgrade.add_argument("--overlay", type=Path, metavar="PATH",
+                         help="Save a multi-view depth/free-space verification overlay PNG")
+    upgrade.add_argument("--report", type=Path, metavar="PATH", help="Write candidate scores and verification JSON")
+    upgrade.set_defaults(run=upgrade_room_cmd)
+
+    for command in (capture, assess, picker, room, transfer, revise, upgrade):
+        formats = ("auto", "arkit", "tum") if command is upgrade else ("auto", "arkit", "tum", "polycam")
+        command.add_argument("--format", choices=formats, default="auto",
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
@@ -190,6 +217,8 @@ def main(argv=None):
     if hasattr(args, "format"):
         try:
             args.adapter = get_adapter(args.format, args.raw_dir)
+            if args.command == "upgrade-room" and not hasattr(args.adapter, "upgrade_room"):
+                upgrade.error("upgrade-room requires an ARKitScenes or TUM capture")
         except ValueError as exc:
             parser.error(str(exc))
     return args.run(args)

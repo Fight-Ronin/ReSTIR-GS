@@ -6,6 +6,7 @@ var _hash: String
 var _pending := {}
 var _alerts := PackedStringArray()
 var _imported_meshes: Array[MeshInstance3D] = []
+const CONFIRMATIONS := {"matched_split": "confirmed_split", "matched_relocated": "confirmed_relocated"}
 
 
 func pending_confirmations() -> Array:
@@ -31,7 +32,7 @@ func _read_records() -> Variant:
 
 
 func _record(part: Dictionary) -> Dictionary:
-    return {"v2_sha256": _hash, "part_name": part.name, "decision": "confirmed_split",
+    return {"v2_sha256": _hash, "part_name": part.name, "decision": CONFIRMATIONS[part.source_backed.status],
         "recipients": part.source_backed.recipients}
 
 
@@ -45,7 +46,8 @@ func _move(group: Dictionary) -> void:
         destinations[mesh] = mesh.global_position
         if mesh in group.nodes:
             destinations[mesh] += group.delta
-            mesh.set_meta("playlatch_pending", false)
+            if mesh.has_meta("playlatch_pending"):
+                mesh.remove_meta("playlatch_pending")
     for mesh: MeshInstance3D in destinations:
         if mesh.global_position != destinations[mesh]:
             mesh.global_position = destinations[mesh]
@@ -140,14 +142,20 @@ func _hold(anchor: MeshInstance3D, part_name: String, reason: String) -> void:
 func _attach(anchor: MeshInstance3D, targets: Array[MeshInstance3D], group: Dictionary, pending: bool) -> void:
     # Remove the authored translation from the coordinate frame. _move applies it once.
     var rest := Transform3D(anchor.global_basis, anchor.get_parent_node_3d().global_position)
+    if group.part.source_backed.status == "matched_relocated":
+        var relocation: Dictionary = group.part.source_backed.relocation
+        var q: Array = relocation.rotation_quat_xyzw
+        var t: Array = relocation.translation_m
+        var fitted := Transform3D(Basis(Quaternion(q[0], q[1], q[2], q[3])), Vector3(t[0], t[1], t[2]))
+        rest = $Geometry.global_transform * fitted * global_transform.affine_inverse() * rest
     for child in anchor.get_children():
         var target := targets[0]
         if pending:
             _suspend(child, &"playlatch_pending", group.suspended)
         anchor.remove_child(child)
-        if targets.size() > 1 and child is Node3D:
+        if child is Node3D:
             var pose: Transform3D = rest * child.transform
-            if not child.position.is_zero_approx():
+            if targets.size() > 1 and not child.position.is_zero_approx():
                 var nearest := INF
                 for piece in targets:
                     var center := piece.to_global(piece.get_aabb().get_center())
@@ -203,7 +211,7 @@ func _apply(part: Dictionary, indexed: Dictionary, records: Array) -> void:
             node.material_override = finish
     var group := {"part": part, "nodes": targets, "delta": delta,
         "attachment_count": anchor.get_child_count(), "suspended": {}}
-    var pending: bool = decision.status == "matched_split" and not _record(part) in records
+    var pending: bool = CONFIRMATIONS.has(decision.status) and not _record(part) in records
     _attach(anchor, targets, group, pending)
     if pending:
         _pending[part.name] = group
@@ -229,7 +237,7 @@ func _ready() -> void:
         repair_store_path = "user://playlatch_repairs/%s.json" % str(manifest.room_id).validate_filename()
     var records = _read_records()
     if records == null:
-        _alerts.append("Cannot read split confirmations")
+        _alerts.append("Cannot read repair confirmations")
         records = []
     var indexed := {}
     for entry in manifest.nodes:
