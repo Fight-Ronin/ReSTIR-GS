@@ -61,7 +61,7 @@ python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
 
 ## TUM RGB-D input
 
-`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room`, `upgrade-room` and `brief-part` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room`, `upgrade-room`, `brief-part` and `assetize-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
 
 ```sh
 raw=outputs/playlatch/freiburg1-room/source/room.tgz
@@ -174,6 +174,22 @@ After upgrading, `rebake-parts` projects calibrated HD photos onto new UV atlase
 python -m playlatch rebake-parts "$v2_glb" "$raw" "$work/v2-textured.glb" \
     --parts "$part" --texture-size 2048 --max-views 64
 ```
+
+### Repair generated assets with RGB-D feedback
+
+`assetize-room` reads the installed room's v1 mesh, writes a metric brief for each physical part, and verifies each round of candidates against the capture. The following command lets a local generator repair rejected parts and publishes the consolidated GLB through the room's revision gate.
+
+```sh
+python -m playlatch assetize-room "$work/room" "$marks" "$raw" --parts "$part" \
+    --command-provider 'python generate_part.py' --work-dir "$work/assetize" \
+    --output-glb "$work/v2.glb" --report "$work/assetize.json" --publish
+```
+
+The generator reads `PLAYLATCH_BRIEF_JSON` and writes to `PLAYLATCH_OUTPUT_GLB`. It also receives `PLAYLATCH_PART_NAME`, `PLAYLATCH_ROUND_IDX` (starting at 1), `PLAYLATCH_FEEDBACK_JSON` and `PLAYLATCH_CUTOUT_PNG`. Optional paths are empty when absent. Each value also has a lowercase command placeholder, such as `{feedback_json}`. Repeat `--command-provider` or `--library-dir` to combine generators or libraries. Libraries contribute in round one. For an HTTP generator, pass `--http-provider URL --cutout-dir DIR` and optionally `--api-key-env VAR`. The multipart request includes the image, brief, part name, round index and any feedback JSON.
+
+By default, an external candidate converges when the verifier accepts it and its total free-space violation ratio is at most 0.10. Only unconverged parts continue, for up to three rounds. Adjust these limits with `--target-fs-max` and `--max-rounds`. Inspect `round_*/feedback/` for the reason, local violation centroid and diagnostic overlay path. The report lists each round's candidates and the final selected recipes. Without providers, the verifier evaluates built-in parametric recipes. Floor healing is enabled by default.
+
+`--rebake-uv auto` preserves upgraded parts with an artist base-color texture and bakes capture photos onto untextured upgrades at 1024 px. Use `always` to rebake every upgrade, `never` to skip baking, or `--rebake-size` to change the resolution. Omit `--publish` to inspect the final GLB before installation.
 
 ## Publish a room revision
 

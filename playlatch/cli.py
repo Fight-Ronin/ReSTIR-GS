@@ -263,7 +263,7 @@ def brief_part_cmd(args):
     return 0
 
 
-def _open_capture_source(adapter, raw_dir):
+def _open_capture_source(adapter, raw_dir, *, filter_confidence=True):
     from contextlib import ExitStack
 
     stack = ExitStack()
@@ -273,11 +273,43 @@ def _open_capture_source(adapter, raw_dir):
         source = stack.enter_context(adapter.TUMSource(raw_dir))
     elif hasattr(adapter, "CaptureReader") and hasattr(adapter, "ARKitScenesSource"):
         reader = stack.enter_context(adapter.CaptureReader(raw_dir))
-        source = adapter.ARKitScenesSource(reader)
+        source = adapter.ARKitScenesSource(reader, filter_confidence=filter_confidence)
     else:
         stack.close()
         raise ValueError(f"Adapter {adapter.__name__} does not expose a supported CaptureSource")
     return stack, source
+
+
+def assetize_room_cmd(args):
+    from playlatch.frontends.assetize import assetize_room
+    from playlatch.frontends.candidate_providers import (
+        CommandCandidateProvider, HttpImageTo3DProvider, LocalLibraryProvider,
+    )
+
+    providers = [LocalLibraryProvider(path) for path in args.library_dir]
+    providers.extend(CommandCandidateProvider(cmd) for cmd in args.command_provider)
+    if args.http_provider:
+        key = os.environ.get(args.api_key_env) if args.api_key_env else None
+        providers.append(HttpImageTo3DProvider(args.http_provider, api_key=key))
+    selection = json.loads(args.selection.read_text())
+    if hasattr(args.adapter, "normalize_legacy_selection"):
+        selection = args.adapter.normalize_legacy_selection(selection)
+    stack, source = _open_capture_source(args.adapter, args.raw_dir, filter_confidence=False)
+    with stack:
+        result = assetize_room(
+            args.room_dir, selection, source, v1_glb=args.v1_glb, output_glb=args.output_glb,
+            part_names=args.parts, providers=providers, max_rounds=args.max_rounds,
+            target_fs_max=args.target_fs_max, heal_floor=not args.no_heal_floor, rebake_uv=args.rebake_uv,
+            rebake_size=args.rebake_size, cutout_dir=args.cutout_dir, work_dir=args.work_dir,
+            publish=args.publish, allow_blocked=args.allow_blocked,
+            template=args.adapter.TEMPLATE, room_prefix=args.adapter.ROOM_PREFIX,
+        )
+    data = json.dumps(result, indent=2, allow_nan=False)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(data + "\n")
+    print(data)
+    return 0 if result["upgraded_parts"] and (not args.publish or result["published"]) else 1
 
 
 def auto_select_cmd(args):
@@ -453,6 +485,29 @@ def main(argv=None):
     upgrade.add_argument("--report", type=Path, metavar="PATH", help="Write candidate scores and verification JSON")
     upgrade.set_defaults(run=upgrade_room_cmd)
 
+    assetize = commands.add_parser("assetize-room", help="Generate, verify and repair room assets, then optionally publish")
+    assetize.add_argument("room_dir", type=Path)
+    assetize.add_argument("selection", type=Path)
+    assetize.add_argument("raw_dir", type=Path)
+    assetize.add_argument("--v1-glb", type=Path, help="Override the installed reference GLB")
+    assetize.add_argument("--output-glb", type=Path, help="Final GLB (default: v2.glb in the work directory)")
+    assetize.add_argument("--parts", nargs="+", metavar="NAME")
+    assetize.add_argument("--library-dir", action="append", type=Path, default=[], metavar="DIR")
+    assetize.add_argument("--command-provider", action="append", default=[], metavar="CMD")
+    assetize.add_argument("--http-provider", metavar="URL")
+    assetize.add_argument("--api-key-env", metavar="VAR", help="Environment variable holding the HTTP bearer token")
+    assetize.add_argument("--cutout-dir", type=Path)
+    assetize.add_argument("--work-dir", type=Path, help="Directory for metric briefs, round GLBs and diagnostics")
+    assetize.add_argument("--max-rounds", type=int, default=3)
+    assetize.add_argument("--target-fs-max", type=float, default=0.10)
+    assetize.add_argument("--no-heal-floor", action="store_true")
+    assetize.add_argument("--rebake-uv", choices=("auto", "always", "never"), default="auto")
+    assetize.add_argument("--rebake-size", type=int, default=1024)
+    assetize.add_argument("--publish", action="store_true", help="Publish through the installed room's revision gate")
+    assetize.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
+    assetize.add_argument("--report", type=Path)
+    assetize.set_defaults(run=assetize_room_cmd)
+
     brief = commands.add_parser("brief-part", help="Export 3D metric briefs and multi-view contact sheets for agentic modeling")
     brief.add_argument("v1_glb", type=Path)
     brief.add_argument("selection", type=Path)
@@ -491,13 +546,20 @@ def main(argv=None):
     rebake.add_argument("--no-inpaint", action="store_true", help="Disable harmonic inpainting of unobserved backfaces")
     rebake.set_defaults(run=rebake_parts_cmd)
 
-    for command in (capture, assess, picker, room, transfer, revise, upgrade, brief, auto_sel, rebake):
+    for command in (capture, assess, picker, room, transfer, revise, upgrade, assetize, brief, auto_sel, rebake):
         command.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto",
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
     if args.command == "export-room" and args.texture_size < 64:
         room.error("--texture-size must be at least 64")
+    if args.command == "assetize-room":
+        if args.max_rounds < 1:
+            assetize.error("--max-rounds must be at least 1")
+        if args.rebake_size < 64:
+            assetize.error("--rebake-size must be at least 64")
+        if not 0 <= args.target_fs_max <= 1:
+            assetize.error("--target-fs-max must be between 0 and 1")
     if args.command == "rebake-parts":
         if args.texture_size < 64:
             rebake.error("--texture-size must be at least 64")
