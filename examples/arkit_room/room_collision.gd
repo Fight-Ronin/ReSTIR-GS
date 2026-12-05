@@ -11,7 +11,7 @@ func _ready() -> void:
             for surf in range(part.mesh.get_surface_count()):
                 if (part.mesh.surface_get_format(surf) & Mesh.ARRAY_FORMAT_COLOR) != 0:
                     var mat := part.get_active_material(surf)
-                    if mat is BaseMaterial3D and mat.albedo_texture == null and not mat.vertex_color_use_as_albedo:
+                    if mat is BaseMaterial3D and mat.resource_name == "PlayLatchVertexColor" and mat.albedo_texture == null and not mat.vertex_color_use_as_albedo:
                         var copy := mat.duplicate() as BaseMaterial3D
                         copy.vertex_color_use_as_albedo = true
                         part.set_surface_override_material(surf, copy)

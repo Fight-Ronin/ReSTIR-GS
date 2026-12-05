@@ -2,6 +2,15 @@
 
 PlayLatch reconstructs a room from registered RGB-D observations, exports the selected geometry to a Godot project, and matches authored part edits to a revised GLB.
 
+From the repository root, install the core, repair and video dependencies in your active Python environment and check which tools are available.
+
+```sh
+pip install -e ".[all]"
+python -m playlatch doctor
+```
+
+Use `python -m playlatch doctor --json` for machine-readable paths, versions and status. By default the exit code reflects the five core Python dependencies. Add `--strict` to also require the repair and video dependencies, the Depth Anything V2 Small ONNX model, Godot and Blender. Node is informational. To check a model outside the default cache, set `PLAYLATCH_MONO_MODEL` to its path and pass that path to `ingest-video --mono-model` when ingesting.
+
 ## Run a room
 
 Run these commands from the repository root with the project Python environment active. For ARKitScenes, the `raw` directory must contain `lowres_wide.traj` and the original `lowres_wide.zip`, `lowres_wide_intrinsics.zip`, `lowres_depth.zip`, and `confidence.zip` archives. For a new freeze, install the reconstruction dependencies as well. [Environment setup](tests/README.md)
@@ -22,11 +31,22 @@ python -m playlatch open-room "$work/room"
 
 For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
 
+For a one-click selection, use `auto-select` with a fit-frame timestamp and a pixel on the part. It combines observations from multiple views into a 3D selection. Supply `--output-dir` for an RGBA cutout and preview. A box prompt uses `--box X0 Y0 X1 Y1` in place of `--point X Y`.
+
+```sh
+python -m playlatch auto-select "$work/frozen" "$raw" "$marks" --append \
+    --name Chair --stamp "$fit_stamp" --point "$x" "$y" --output-dir "$work/cutouts"
+```
+
 `freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
 
 To fill small depth gaps and apply six Taubin smoothing iterations, run `python -m playlatch freeze "$raw" "$work/frozen-completed" --complete-holes --smooth 6`. Both options also work independently with ARKitScenes, TUM or Polycam. Either option activates missing-face color recovery. The optional `completion` entry in `freeze.json` counts synthesized triangles before simplification and recovered or fallback colors on the final mesh.
 
+Add `--complete-planes` to `freeze` to extend dominant planes into unobserved gaps while preserving measured free space.
+
 To bake calibrated multi-view RGB observations into an embedded PNG texture atlas instead of per-triangle vertex colors, add `--textured` (and optionally `--texture-size 2048`) to `export-room` across ARKitScenes, TUM or Polycam. Textured exports preserve `room_transfer`, authored material overrides, collision shapes and all four preview styles.
+
+Use `export-room` with `--textured --exposure-align --inpaint-unbaked` to balance exposure across views and fill unobserved texels within each UV chart.
 
 In a freshly exported room preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
 
@@ -146,6 +166,15 @@ python -m playlatch upgrade-room "$v1_glb" "$marks" "$raw" "$work/v2.glb" \
 
 `brief-part` exports a structured 3D metric brief (`<part>_brief.json`, including surface-normal decomposition, facing frame, floor height and parametric baseline scores) and a multi-view contact sheet (`<part>_views.png`) for agentic or external modeling. Passing `--diagnose DIR` to `upgrade-room` writes per-candidate red/green/cyan verification strips and 3D free-space violation centroids even when a candidate is rejected. The CLI also evaluates parametric recipes when an external candidate is supplied. Check each part's `selected_recipe` and each candidate's `accepted` field in the report. For an automatically aligned asset, `metadata.alignment` records uniform scale, yaw about capture-world up, capture-world translation in metres, and whether the fit used a supporting floor.
 
+Use `upgrade-room --library-dir DIR` to evaluate library meshes alongside explicit `--candidate` entries. For each selected physical part, discovery takes up to eight GLBs from `DIR/<part>/`. If that folder has no GLBs, it looks for top-level filenames containing the part name, then falls back to all top-level GLBs. Use `--parts` to limit discovery and upgrading.
+
+After upgrading, `rebake-parts` projects calibrated HD photos onto new UV atlases for the named low-poly parts. Write the result to a new GLB and use that path when publishing the revision.
+
+```sh
+python -m playlatch rebake-parts "$v2_glb" "$raw" "$work/v2-textured.glb" \
+    --parts "$part" --texture-size 2048 --max-views 64
+```
+
 ## Publish a room revision
 
 ```sh
@@ -179,6 +208,7 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | --- | --- |
 | `cli.py` | Arguments and dispatch for the public commands |
 | `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export, low-poly upgrading and edit matching |
+| `frontends/` | Multi-view part selection, RGBA cutouts and external mesh candidate providers |
 | `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
 | `adapters/tum_rgbd.py` | TUM directory and archive reader, timestamp registration, rectification and room commands |
 | `adapters/polycam.py` | Polycam Raw and Nerfstudio `transforms.json` reader, calibration and room commands |

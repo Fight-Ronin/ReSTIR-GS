@@ -17,17 +17,22 @@ dependencies = [
 
 [project.optional-dependencies]
 repair = ["pycolmap>=4.2,<5", "scikit-image==0.26.0", "fast-simplification==0.2.0"]
+video = ["pycolmap>=4.2,<5", "onnxruntime>=1.18"]
+all = ["pycolmap>=4.2,<5", "scikit-image==0.26.0", "fast-simplification==0.2.0", "onnxruntime>=1.18"]
 
 [project.scripts]
 playlatch = "playlatch.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["playlatch", "playlatch.adapters", "playlatch.core", "playlatch.checks", "playlatch.tests",
-           "examples.arkit_room", "docs"]
+           "playlatch.frontends", "examples.arkit_room", "examples.arkit_room.addons.playlatch",
+           "examples.blender_addon", "docs"]
 
 [tool.setuptools.package-data]
 playlatch = ["requirements*.txt", "reference/*.json", "README.md"]
 "playlatch.checks" = ["*.gd", "*.sh"]
 "playlatch.tests" = ["README.md"]
-"examples.arkit_room" = ["*.in", "*.gd", "*.tscn", "*.tres", "*.json", "README.md"]
+"examples.arkit_room" = ["*.in", "*.gd", "*.gdshader", "*.tscn", "*.tres", "*.json", "README.md"]
+"examples.arkit_room.addons.playlatch" = ["*.cfg", "*.gd"]
+"examples.blender_addon" = ["*.py", "README.md"]
 docs = ["*.md", "baselines/*.md", "tasks/*_handoff.md", "trials/*.md", "trials/*.csv"]

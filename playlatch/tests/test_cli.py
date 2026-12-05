@@ -1,11 +1,14 @@
 """Exercise the module entry point without loading capture or rendering dependencies."""
 from contextlib import redirect_stderr, redirect_stdout
+from fnmatch import fnmatchcase
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import call, patch
 
@@ -23,7 +26,7 @@ class CliTests(unittest.TestCase):
         (self.raw / "lowres_wide.zip").touch()
 
     def test_help_without_site_packages(self):
-        commands = ["smoke", "freeze", "score", "pick-room", "export-room", "open-room",
+        commands = ["doctor", "smoke", "freeze", "score", "pick-room", "export-room", "open-room",
                     "check-room", "transfer-room", "revise-room"]
         for args in [[], *([name] for name in commands)]:
             with self.subTest(args=args):
@@ -34,6 +37,114 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 for name in args or commands:
                     self.assertIn(name, run.stdout)
+
+    def test_doctor_json_and_human_output(self):
+        model = self.raw / "depth.onnx"
+        self.enterContext(patch.dict(os.environ, PLAYLATCH_MONO_MODEL=str(model), BLENDER=sys.executable))
+        spec = self.enterContext(patch("importlib.util.find_spec", return_value=object()))
+        self.enterContext(patch("importlib.metadata.version", return_value="1.2.3"))
+        self.enterContext(patch("playlatch.cli.godot_executable", return_value="/tools/godot"))
+        self.enterContext(patch("shutil.which", side_effect=lambda name: name if name == sys.executable else None))
+        self.enterContext(patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="4.7\n")))
+
+        def report(*flags):
+            with redirect_stdout(StringIO()) as out:
+                code = main(["doctor", "--json", *flags])
+            data = json.loads(out.getvalue())
+            self.assertEqual(data["ok"], code == 0)
+            return code, data
+
+        code, data = report()
+        self.assertEqual(code, 0)
+        self.assertEqual(data["python"], {"executable": sys.executable, "version": sys.version.split()[0]})
+        self.assertEqual(set(data["core"]), {"numpy", "cv2", "PIL", "scipy", "trimesh"})
+        self.assertEqual(set(data["optional_repair"]), {"skimage", "fast_simplification"})
+        self.assertEqual(set(data["optional_video"]), {"pycolmap", "onnxruntime", "mono_model"})
+        self.assertTrue(all(dep == {"ok": True, "version": "1.2.3"} for dep in data["core"].values()))
+        self.assertEqual(data["tools"]["godot"], {"ok": True, "version": "4.7", "path": "/tools/godot"})
+        self.assertEqual(data["tools"]["blender"]["path"], sys.executable)
+        self.assertFalse(data["tools"]["node"]["ok"])
+        self.assertFalse(data["optional_video"]["mono_model"]["exists"])
+        self.assertEqual(report("--strict")[0], 1)
+        model.write_bytes(b"test")
+        code, data = report("--strict")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["optional_video"]["mono_model"],
+                         {"ok": True, "exists": True, "path": str(model), "size_bytes": 4})
+        spec.side_effect = lambda name: None if name == "onnxruntime" else object()
+        self.assertEqual(report()[0], 0)
+        self.assertEqual(report("--strict")[0], 1)
+        spec.side_effect = lambda name: None if name in ("numpy", "onnxruntime") else object()
+        code, data = report()
+        self.assertEqual(code, 1)
+        self.assertEqual(data["core"]["numpy"], {"ok": False, "version": None})
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(main(["doctor"]), 1)
+        self.assertRegex(out.getvalue(), r"\[OK\]\s+python")
+        self.assertRegex(out.getvalue(), r"\[MISSING\]\s+numpy")
+        self.assertRegex(out.getvalue(), r'\[OPTIONAL\]\s+onnxruntime\s+pip install "playlatch\[video\]"')
+
+    def test_upgrade_room_library_dir_routing(self):
+        library = self.raw / "library"
+        for name in ("Desk", "Chair", "Decal"):
+            (library / name).mkdir(parents=True)
+            (library / name / "model.glb").touch()
+        selection = self.raw / "selection.json"
+        selection.write_text(json.dumps({"parts": [{"name": "Desk"}, {"name": "Chair"},
+                                                   {"name": "Decal", "visual_only": True}]}))
+        args = ["upgrade-room", "v1.glb", str(selection), str(self.raw), "v2.glb",
+                "--library-dir", str(library), "--candidate", "Desk=explicit.glb"]
+        desk = [Path("explicit.glb"), library / "Desk/model.glb"]
+        with (patch("playlatch.adapters.arkitscenes.upgrade_room", return_value={"upgraded_parts": ["Desk"]}) as run,
+              redirect_stdout(StringIO())):
+            self.assertEqual(main(args), 0)
+            self.assertEqual(run.call_args.kwargs["extra_candidates"], {"Desk": desk, "Chair": [library / "Chair/model.glb"]})
+            self.assertEqual(main([*args, "--parts", "Desk"]), 0)
+            self.assertEqual(run.call_args.kwargs["extra_candidates"], {"Desk": desk})
+            self.assertEqual(run.call_args.kwargs["part_names"], ["Desk"])
+            legacy = library / "DiningTabletop" / "table.glb"
+            legacy.parent.mkdir()
+            legacy.touch()
+            selection.write_text(json.dumps({"tabletop": {}, "screen": {}}))
+            self.assertEqual(main(args), 0)
+            self.assertEqual(run.call_args.kwargs["extra_candidates"],
+                             {"Desk": [Path("explicit.glb")], "DiningTabletop": [legacy]})
+
+    def test_rebake_parts_validation(self):
+        args = ["rebake-parts", "in.glb", str(self.raw), "out.glb", "--parts", "Desk"]
+        for option, value, minimum in (("--texture-size", "32", 64), ("--max-views", "0", 1)):
+            with self.subTest(option=option), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as failure:
+                main([*args, option, value])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(f"{option} must be at least {minimum}", err.getvalue())
+        with patch("playlatch.cli.rebake_parts_cmd", return_value=0) as run:
+            self.assertEqual(main([*args, "--texture-size", "64", "--max-views", "1"]), 0)
+            run.assert_called_once()
+
+    def test_pyproject_packaging_completeness(self):
+        config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        extras = config["project"]["optional-dependencies"]
+        repair = {"pycolmap>=4.2,<5", "scikit-image==0.26.0", "fast-simplification==0.2.0"}
+        video = {"pycolmap>=4.2,<5", "onnxruntime>=1.18"}
+        self.assertEqual(set(extras["repair"]), repair)
+        self.assertEqual(set(extras["video"]), video)
+        self.assertEqual(set(extras["all"]), repair | video)
+        setup = config["tool"]["setuptools"]
+        include = setup["packages"]["find"]["include"]
+        for package, files in {
+            "playlatch.frontends": ["segment.py", "candidate_providers.py"],
+            "examples.arkit_room": ["room_postprocess.gdshader"],
+            "examples.arkit_room.addons.playlatch": ["plugin.cfg", "plugin.gd", "panel.gd"],
+            "examples.blender_addon": ["playlatch_bridge.py", "README.md"],
+        }.items():
+            with self.subTest(package=package):
+                self.assertTrue(any(fnmatchcase(package, pattern) for pattern in include))
+                folder = ROOT.joinpath(*package.split("."))
+                for filename in files:
+                    self.assertTrue((folder / filename).is_file(), filename)
+                    if not filename.endswith(".py"):
+                        self.assertTrue(any(fnmatchcase(filename, pattern)
+                                            for pattern in setup["package-data"][package]), filename)
 
     def test_route_commands(self):
         freeze = self.enterContext(patch("playlatch.adapters.arkitscenes.freeze"))
@@ -149,8 +260,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, 2)
 
     def test_score_reports_independent_ranking_goals(self):
-        import json
-
         import numpy as np
         from playlatch.adapters import arkitscenes
         from playlatch.core.capture import ViewObservation

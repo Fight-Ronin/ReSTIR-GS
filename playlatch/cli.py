@@ -1,9 +1,11 @@
 """Freeze and score a capture route, export a room, or verify a Godot project."""
 import argparse
+from importlib import metadata, util
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -72,6 +74,99 @@ def godot_executable(override):
     raise ValueError("Godot executable not found. Pass --godot PATH, set GODOT, or add godot to PATH.")
 
 
+def _package_check(module, *distributions):
+    present = util.find_spec(module) is not None
+    if present:
+        for name in distributions or (module,):
+            try:
+                return {"ok": True, "version": metadata.version(name)}
+            except metadata.PackageNotFoundError:
+                continue
+    return {"ok": present, "version": None}
+
+
+def _model_check():
+    path = Path(os.environ.get("PLAYLATCH_MONO_MODEL") or
+                Path.home() / ".cache/playlatch/depth_anything_v2_vits.onnx").expanduser()
+    try:
+        info = path.stat()
+    except OSError:
+        info = None
+    exists = info is not None and stat.S_ISREG(info.st_mode)
+    return {"ok": exists, "exists": exists, "path": str(path), "size_bytes": info.st_size if exists else 0}
+
+
+def _tool_checks():
+    try:
+        godot = godot_executable(None)
+    except ValueError:
+        godot = None
+    version = None
+    if godot:
+        try:
+            result = subprocess.run([godot, "--version"], capture_output=True, text=True, timeout=5, check=True)
+            version = result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    blender = None
+    for candidate in (os.getenv("BLENDER"), "/Applications/Blender.app/Contents/MacOS/Blender", "blender"):
+        if candidate:
+            blender = shutil.which(os.path.expanduser(candidate))
+            if blender:
+                break
+    node = shutil.which("node")
+    return {
+        "godot": {"ok": bool(godot), "path": godot, "version": version},
+        "blender": {"ok": bool(blender), "path": blender},
+        "node": {"ok": bool(node), "path": node},
+    }
+
+
+def doctor(args):
+    core = {
+        "numpy": _package_check("numpy"),
+        "cv2": _package_check("cv2", "opencv-python-headless", "opencv-python",
+                              "opencv-contrib-python-headless", "opencv-contrib-python"),
+        "PIL": _package_check("PIL", "Pillow"),
+        "scipy": _package_check("scipy"),
+        "trimesh": _package_check("trimesh"),
+    }
+    repair = {"skimage": _package_check("skimage", "scikit-image"),
+              "fast_simplification": _package_check("fast_simplification", "fast-simplification")}
+    video = {"pycolmap": _package_check("pycolmap"), "onnxruntime": _package_check("onnxruntime"),
+             "mono_model": _model_check()}
+    tools = _tool_checks()
+    checks = {**core, **repair, **video, **tools}
+    required = set(core)
+    if args.strict:
+        required.update(repair, video, ("godot", "blender"))
+    ok = all(checks[name]["ok"] for name in required)
+    python = {"executable": sys.executable, "version": sys.version.split()[0]}
+    if args.json:
+        print(json.dumps(dict(python=python, core=core, optional_repair=repair, optional_video=video,
+                              tools=tools, ok=ok), indent=2))
+    else:
+        hints = {**dict.fromkeys(core, "pip install playlatch"),
+                 **dict.fromkeys(repair, 'pip install "playlatch[repair]"'),
+                 **dict.fromkeys(video, 'pip install "playlatch[video]"'),
+                 "mono_model": "Set PLAYLATCH_MONO_MODEL to a Depth Anything V2 Small ONNX file.",
+                 "godot": "Install Godot and set GODOT to its executable.",
+                 "blender": "Install Blender and set BLENDER to its executable.",
+                 "node": "Install Node.js to provide node on PATH."}
+        print(f"{'[OK]':10} {'python':20} {python['version']} {sys.executable}")
+        for name, check in checks.items():
+            if check["ok"]:
+                marker = "[OK]"
+                detail = " ".join(filter(None, (check.get("version"), check.get("path"))))
+                if "size_bytes" in check:
+                    detail += f" ({check['size_bytes']} bytes)"
+            else:
+                marker = "[MISSING]" if name in required else "[OPTIONAL]"
+                detail = hints[name]
+            print(f"{marker:10} {name:20} {detail}".rstrip())
+    return 0 if ok else 1
+
+
 def open_room(args):
     for filename in ("project.godot", "room.tscn"):
         if not (args.room_dir / filename).is_file():
@@ -130,6 +225,21 @@ def upgrade_room_cmd(args):
             raise SystemExit(f"upgrade-room: expected --candidate PART=PATH.glb, got {spec!r}")
         part_name, path_str = spec.split("=", 1)
         extra.setdefault(part_name, []).append(Path(path_str))
+    if args.library_dir is not None:
+        from playlatch.frontends.candidate_providers import LocalLibraryProvider
+
+        library = LocalLibraryProvider(args.library_dir)
+        selection = json.loads(args.selection.read_text())
+        if hasattr(args.adapter, "normalize_legacy_selection"):
+            selection = args.adapter.normalize_legacy_selection(selection)
+        for part in selection.get("parts", []):
+            name = part["name"]
+            if part.get("visual_only") or (args.parts is not None and name not in args.parts):
+                continue
+            # Local discovery only uses the part name and library directory.
+            found = library.generate(name, args.selection, output_dir=args.output_glb.parent)
+            if found:
+                extra[name] = list(dict.fromkeys([*extra.get(name, []), *found]))
     kwargs = dict(
         part_names=args.parts, heal_floor=args.heal_floor,
         extra_candidates=extra or None, overlay=args.overlay,
@@ -229,6 +339,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m playlatch", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
+    diagnostics = commands.add_parser("doctor", help="Check Python dependencies, the cached depth model and tools")
+    diagnostics.add_argument("--json", action="store_true", help="Print machine-readable diagnostics")
+    diagnostics.add_argument("--strict", action="store_true", help="Also require repair, video, Godot and Blender")
+    diagnostics.set_defaults(run=doctor)
+
     baseline = commands.add_parser("smoke", help="Run the test suite, including the Godot room package check")
     baseline.add_argument("--python", metavar="PATH", help="Override PYTHON for the test suite")
     baseline.add_argument("--godot", metavar="PATH", help="Override GODOT for the room package check")
@@ -325,6 +440,8 @@ def main(argv=None):
     upgrade.add_argument("raw_dir", type=Path)
     upgrade.add_argument("output_glb", type=Path)
     upgrade.add_argument("--parts", nargs="+", metavar="NAME", help="Only upgrade these selected parts")
+    upgrade.add_argument("--library-dir", type=Path, metavar="DIR",
+                         help="Discover per-part .glb candidates from a local asset library directory")
     upgrade.add_argument("--candidate", action="append", metavar="PART=PATH",
                          help="External GLB candidate for a part (repeatable)")
     upgrade.add_argument("--heal-floor", action="store_true",
@@ -381,6 +498,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "export-room" and args.texture_size < 64:
         room.error("--texture-size must be at least 64")
+    if args.command == "rebake-parts":
+        if args.texture_size < 64:
+            rebake.error("--texture-size must be at least 64")
+        if args.max_views < 1:
+            rebake.error("--max-views must be at least 1")
     if args.command == "freeze" and args.smooth < 0:
         capture.error("--smooth must be nonnegative")
     if hasattr(args, "format"):
