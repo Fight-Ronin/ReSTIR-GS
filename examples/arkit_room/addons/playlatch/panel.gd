@@ -17,6 +17,7 @@ var _rows: VBoxContainer
 var _notice: Label
 var _paths := {}
 var _preview: MeshInstance3D
+var _reference_glb := ""
 
 
 func _read_json(path: String) -> Variant:
@@ -68,22 +69,27 @@ func refresh(root: String = "res://") -> void:
     _manifest = {}
     _message = ""
     var fields := {}
+    var active_mesh := ""
     var file := FileAccess.open(root.path_join("generated/layout.tscn"), FileAccess.READ)
     if file:
         # Read the generated root's serialized strings before GLB import is available.
         var in_root := false
         while file.get_position() < file.get_length():
             var line := file.get_line().strip_edges()
-            if line.begins_with("[node "):
+            if line.begins_with("[ext_resource ") and 'id="mesh"' in line:
+                active_mesh = line.get_slice('path="', 1).get_slice('"', 0)
+            elif line.begins_with("[node "):
                 if in_root:
                     break
                 in_root = true
             elif in_root:
                 var key := line.get_slice("=", 0).strip_edges()
-                if key in ["metadata/playlatch_room", "manifest_name", "repair_store_path"]:
+                if key in ["metadata/playlatch_room", "metadata/playlatch_reference", "manifest_name", "repair_store_path"]:
                     var value = JSON.parse_string(line.substr(line.find("=") + 1))
                     if value is String:
                         fields[key] = value
+    var reference: String = fields.get("metadata/playlatch_reference", active_mesh)
+    _reference_glb = root.path_join("generated").path_join(reference) if reference != "" else ""
     room_id = fields.get("metadata/playlatch_room", "")
     manifest_name = fields.get("manifest_name", "")
     repair_store_path = fields.get("repair_store_path", "")
@@ -193,6 +199,82 @@ func run_revise(python: String, v2_glb: String, selection: String, raw_dir: Stri
     return code
 
 
+func build_upgrade_args(v1_glb_path: String, selection_path: String, raw_dir: String, output_glb: String,
+        part_name := "", candidate_glb := "", heal_floor := true, all_parts := PackedStringArray()) -> PackedStringArray:
+    var dest := ProjectSettings.globalize_path(output_glb)
+    var args := PackedStringArray(["-m", "playlatch", "upgrade-room", ProjectSettings.globalize_path(v1_glb_path),
+        ProjectSettings.globalize_path(selection_path), ProjectSettings.globalize_path(raw_dir), dest,
+        "--report", dest.get_basename() + ".json"])
+    if not part_name.is_empty():
+        args.append_array(["--parts", part_name])
+    if not candidate_glb.is_empty():
+        var targets := PackedStringArray([part_name]) if not part_name.is_empty() else all_parts
+        if targets.is_empty():
+            return PackedStringArray()
+        for target in targets:
+            args.append_array(["--candidate", target + "=" + ProjectSettings.globalize_path(candidate_glb)])
+    if heal_floor:
+        args.append("--heal-floor")
+    return args
+
+
+func _upgrade_error(message: String, code := 1) -> int:
+    _message = message
+    _render()
+    return code
+
+
+func run_upgrade_and_revise(python_bin: String, selection_path: String, raw_dir: String,
+        part_name := "", candidate_glb := "", heal_floor := true) -> int:
+    refresh(project_root)
+    if _reference_glb.is_empty() or not FileAccess.file_exists(_reference_glb):
+        return _upgrade_error("Cannot locate the installed v1 reference GLB.")
+    var targets := PackedStringArray()
+    if part_name.is_empty() and not candidate_glb.is_empty():
+        var selection = _read_json(selection_path)
+        if selection is Dictionary and selection.get("parts") is Array:
+            for part in selection.get("parts", []):
+                if part is Dictionary and part.get("name") is String and not part.get("visual_only", false):
+                    targets.append(part.name)
+        if targets.is_empty():
+            return _upgrade_error("Cannot find physical parts in the selection.")
+    var temp := DirAccess.create_temp("playlatch-upgrade")
+    if temp == null:
+        return _upgrade_error("Cannot create a temporary upgrade directory.")
+    var dest := temp.get_current_dir().path_join("v2.glb")
+    var args := build_upgrade_args(_reference_glb, selection_path, raw_dir, dest,
+        part_name, candidate_glb, heal_floor, targets)
+    var output := []
+    var code := OS.execute(python_bin, args, output, true)
+    var report = _read_json(dest.get_basename() + ".json")
+    if not report is Dictionary:
+        return _upgrade_error("upgrade-room failed (%d)\n%s" % [code, "\n".join(output).strip_edges()],
+            code if code != 0 else 1)
+
+    var recipes := PackedStringArray()
+    var rejection := ""
+    var accepted_external := false
+    for part in report.get("parts", []):
+        if part.get("upgraded"):
+            recipes.append("%s · %s" % [part.name, part.selected_recipe])
+        for entry in part.get("candidates", []):
+            if not candidate_glb.is_empty() and not entry.metadata.has("source_glb"):
+                continue
+            if entry.accepted:
+                accepted_external = true
+            elif rejection.is_empty():
+                rejection = "%s · %s · free-space violations: total %.1f%%, extension %.1f%%" % [
+                    entry.recipe, entry.reason, 100 * entry.tot_fs_violation_ratio, 100 * entry.ext_fs_violation_ratio]
+    if code != 0 or report.get("upgraded_parts", []).is_empty() or (not candidate_glb.is_empty() and not accepted_external):
+        return _upgrade_error("Upgrade rejected · " + (rejection if rejection != "" else "No verified parts."),
+            code if code != 0 else 1)
+    code = run_revise(python_bin, dest, selection_path, raw_dir)
+    if code == 0:
+        _message = "Published %s · healed floor faces: %d" % [", ".join(recipes), report.healed_floor_faces]
+        _render()
+    return code
+
+
 func _button(parent: Control, caption: String, action: Callable) -> Button:
     var button := Button.new()
     button.text = caption
@@ -238,6 +320,25 @@ func _ready() -> void:
     _path_field(grid, "Python", "", FileDialog.FILE_MODE_OPEN_FILE)
     _paths.Python.text = "python3"
     _button(self, "Revise from GLB...", _revise_clicked)
+    var upgrade := GridContainer.new()
+    upgrade.columns = 7
+    add_child(upgrade)
+    _path_field(upgrade, "Candidate GLB", "*.glb", FileDialog.FILE_MODE_OPEN_FILE)
+    _label(upgrade, "Part")
+    var part := LineEdit.new()
+    part.placeholder_text = "All physical parts"
+    upgrade.add_child(part)
+    var heal := CheckBox.new()
+    heal.text = "Heal floor"
+    heal.button_pressed = true
+    upgrade.add_child(heal)
+    _button(upgrade, "Upgrade & Publish", func():
+        for key in ["Python", "Selection", "Raw directory"]:
+            if _paths[key].text.strip_edges().is_empty():
+                _upgrade_error("Choose a path for %s." % key)
+                return
+        run_upgrade_and_revise(_paths.Python.text, _paths.Selection.text, _paths["Raw directory"].text,
+            part.text.strip_edges(), _paths["Candidate GLB"].text.strip_edges(), heal.button_pressed))
     refresh(project_root)
 
 
@@ -264,7 +365,7 @@ func _path_field(grid: GridContainer, caption: String, filter: String, mode: Fil
 
 
 func _revise_clicked() -> void:
-    for key in _paths:
+    for key in ["Python", "v2.glb", "Selection", "Raw directory"]:
         if _paths[key].text.strip_edges().is_empty():
             _message = "Choose a path for %s." % key
             _render()

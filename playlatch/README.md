@@ -39,7 +39,7 @@ python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
 
 ## TUM RGB-D input
 
-`freeze`, `score`, `pick-room`, `export-room`, `transfer-room` and `revise-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room` and `upgrade-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
 
 ```sh
 raw=outputs/playlatch/freiburg1-room/source/room.tgz
@@ -99,6 +99,34 @@ python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "
 python -m playlatch freeze /path/to/transforms-capture "$work/transforms-frozen" --format auto
 ```
 
+## Upgrade scanned parts to low-poly
+
+`upgrade-room` replaces rough selected `v1` scan parts with verified low-poly `v2` meshes, normalizes each upgraded part's pivot to its base center, and scores every candidate across calibrated multi-view RGB-D depth, silhouette IoU, free-space consistency, and `room_transfer` acceptance. Pass `--candidate PART=PATH.glb` (repeatable) to evaluate externally generated meshes (e.g., from Blender `bpy` scripts or 3D generators) through the same verifier.
+
+```sh
+python -m playlatch upgrade-room "$v1_glb" "$marks" "$raw" "$v2_glb" \
+    --heal-floor --overlay "$work/upgrade.png" --report "$work/upgrade.json"
+python -m playlatch revise-room "$work/room" "$v2_glb" "$marks" "$raw"
+```
+
+### Upgrade & Publish in Godot
+
+In the Godot **PlayLatch** bottom panel, choose the selection JSON, raw capture directory and Python executable that has PlayLatch installed. Click **Upgrade & Publish** to fit parametric geometry to the selected physical parts. Enter a **Part** name to limit the upgrade. **Heal floor** starts enabled and adds a two-triangle floor patch under each floor-standing winner.
+
+For an asset-library or AI-generated model, choose an upright, embedded **Candidate GLB**. With **Part** empty, the panel tries the asset against every physical part in the selection. The upgrader keeps an already aligned placement eligible and tries four horizontal orientations with uniform scale. Calibrated depth, observed free space and the transfer decision determine which recipe wins. The importer preserves face-averaged vertex colors and uses the primitive material's base color when vertex colors are absent.
+
+The panel uses the installed v1 reference for each upgrade, stages the scored GLB in a temporary directory and publishes the winning recipes through `revise-room`. The notice lists the recipes and healed face count. If every pose of the supplied asset fails review, the panel displays the rejection and keeps the active revision.
+
+To inspect all hypotheses and their total and extension free-space violation ratios before publication, run the CLI directly. Replace the part name with one from your selection.
+
+```sh
+part=DiningTabletop
+python -m playlatch upgrade-room "$v1_glb" "$marks" "$raw" "$work/v2.glb" \
+    --parts "$part" --candidate "$part=$candidate_glb" --heal-floor --report "$work/upgrade.json"
+```
+
+The CLI also evaluates parametric recipes when an external candidate is supplied. Check each part's `selected_recipe` and each candidate's `accepted` field in the report. For an automatically aligned asset, `metadata.alignment` records uniform scale, yaw about capture-world up, capture-world translation in metres, and whether the fit used a supporting floor.
+
 ## Publish a room revision
 
 ```sh
@@ -129,9 +157,10 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | Path | Responsibility |
 | --- | --- |
 | `cli.py` | Arguments and dispatch for the public commands |
-| `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export and edit matching |
+| `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export, low-poly upgrading and edit matching |
 | `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
 | `adapters/tum_rgbd.py` | TUM directory and archive reader, timestamp registration, rectification and room commands |
+| `adapters/polycam.py` | Polycam Raw and Nerfstudio `transforms.json` reader, calibration and room commands |
 | `reference/` | Fit selections for captures 41069021 and 42445991 |
 | `../examples/arkit_room/` | Godot room templates used by the exporter |
 | `checks/` | Smoke runner, room review and Blender/Godot transfer benchmark |

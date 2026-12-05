@@ -12,9 +12,10 @@ import unittest
 import numpy as np
 
 from playlatch.adapters import arkitscenes
-from playlatch.core import glb
+from playlatch.core import glb, room_upgrade
 from playlatch.tests.test_arkit_room_play import BUNDLED, ROOT, TRIAL
 from playlatch.tests.test_core_scene_agnostic import make_revision
+from playlatch.tests.test_room_upgrade import write_canonical_asset
 
 
 PART = "DiningTabletop"
@@ -33,6 +34,8 @@ func inspect_room():
         "revise":
             result.args = panel.build_revise_args(args[2], args[3], args[4])
             result.code = panel.run_revise(args[1], args[2], args[3], args[4])
+        "upgrade":
+            result.code = panel.run_upgrade_and_revise(args[1], args[2], args[3], args[4], args[5])
         "confirm":
             result.before = panel.part_summaries()
             result.denied = panel.confirm_part("Merged")
@@ -47,6 +50,21 @@ func inspect_room():
             root.add_child(room)
             result.runtime_pending = room.pending_confirmations()
             result.diagnostics = room.diagnostics()
+            if args.size() > 1:
+                var table = room.get_node("Geometry/Revision").find_child(args[1], true, false)
+                var trigger = table.get_node("Trigger")
+                var visitor := Area3D.new()
+                visitor.collision_layer = 2
+                var shape := CollisionShape3D.new()
+                shape.shape = SphereShape3D.new()
+                visitor.add_child(shape)
+                visitor.position = trigger.global_position
+                root.add_child(visitor)
+                for i in 5:
+                    await physics_frame
+                result.trigger = trigger is Area3D and trigger.overlaps_area(visitor)
+                visitor.free()
+                result.finish = table.material_override.resource_path
             room.free()
     result.summaries = panel.part_summaries()
     result.room_id = panel.room_id
@@ -85,6 +103,11 @@ func check_workbench():
                     active.append(node.material_override.get_shader_parameter("style"))
             presets.append(active)
         var args = OS.get_cmdline_user_args()
+        if args[0] == "upgrade":
+            var command = panel.build_upgrade_args(args[6], args[2], args[3], args[7], args[4], args[5])
+            var rc = panel.run_upgrade_and_revise(args[1], args[2], args[3], args[4], args[5])
+            print("UPGRADE ", JSON.stringify([command, rc, panel._notice.text, panel.manifest_name]))
+            break
         var code = panel.run_revise(args[0], args[1], args[2], args[3])
         print("EDITOR_PROBE ", JSON.stringify([presets, code]))
         break
@@ -165,7 +188,7 @@ class EditorPluginTests(unittest.TestCase):
         report, = [line.removeprefix("WORKBENCH ") for line in log.splitlines() if line.startswith("WORKBENCH ")]
         return json.loads(report)
 
-    def test_docked_style_picker_and_automatic_import(self):
+    def install_editor_driver(self):
         self.engine("--import")
         # Drive the installed plugin from the editor's tree after initial import.
         addon = self.room / "addons/test_driver"
@@ -175,6 +198,9 @@ class EditorPluginTests(unittest.TestCase):
         project = self.room / "project.godot"
         project.write_text(project.read_text().replace('"res://addons/playlatch/plugin.cfg")',
                            '"res://addons/playlatch/plugin.cfg", "res://addons/test_driver/plugin.cfg")'))
+
+    def test_docked_style_picker_and_automatic_import(self):
+        self.install_editor_driver()
         log = self.engine("--editor", "--quit-after", "180", "--", sys.executable, self.split, MARKS, TRIAL / "raw")
         result, = [json.loads(line.removeprefix("EDITOR_PROBE ")) for line in log.splitlines()
                    if line.startswith("EDITOR_PROBE ")]
@@ -182,6 +208,58 @@ class EditorPluginTests(unittest.TestCase):
         imported = self.room / "generated" / f"room-{glb.digest(self.split)[:20]}.glb.import"
         self.assertTrue(imported.is_file(), log)
         self.assertEqual(self.inspect("runtime")["runtime_pending"], [PART])
+
+    def test_upgrade_publish_reimport_and_cold_reopen(self):
+        self.assertIn("4.7.2", self.engine("--version"))
+        wrapper = self.room / "room.tscn"
+        scene = wrapper.read_text().replace('[node name="Room"', '[sub_resource type="SphereShape3D" id="sphere"]\n'
+                                            '\n[node name="Room"', 1)
+        wrapper.write_text(scene + f'\n[node name="Trigger" type="Area3D" parent="RoomGeometry/{PART}"]\n'
+                           'collision_mask = 2\n'
+                           f'\n[node name="Shape" type="CollisionShape3D" parent="RoomGeometry/{PART}/Trigger"]\n'
+                           'shape = SubResource("sphere")\n')
+        generated = self.room / "generated"
+        reference, = generated.glob("*.glb")
+        nodes = room_upgrade.mesh_nodes(*glb.load_glb(reference), np.eye(4))
+        tabletop = next(node for node in nodes if node.name == PART)
+        asset = write_canonical_asset(self.work / "studio finish.glb", tabletop.triangles)
+        self.install_editor_driver()
+        for candidate, name in [("", ""), (str(asset), PART)]:
+            with self.subTest(candidate=candidate):
+                output = self.work / "argument probe.glb"
+                log = self.engine("--editor", "--quit-after", "180", "--", "upgrade", sys.executable,
+                                  MARKS, TRIAL / "raw", name, candidate, reference, output)
+                row, = [json.loads(line[8:]) for line in log.splitlines() if line.startswith("UPGRADE ")]
+                args, code, notice, manifest = row
+                expected = ["-m", "playlatch", "upgrade-room", str(reference), str(MARKS), str(TRIAL / "raw"),
+                            str(output), "--report", str(output.with_suffix(".json"))]
+                if candidate:
+                    expected += ["--parts", PART, "--candidate", f"{PART}={asset}"]
+                self.assertEqual(args, expected + ["--heal-floor"])
+                self.assertEqual(code, 0, notice)
+                self.assertIn("external:studio finish@yaw" if candidate else "round_pedestal_table", notice)
+                self.assertIn("healed floor faces:", notice)
+                transfer = json.loads((generated / manifest).read_text())
+                self.assertEqual(transfer["parts"][0]["source_backed"]["status"], "matched_unique")
+                published = generated / f"room-{transfer['v2_sha256'][:20]}.glb"
+                self.assertTrue(published.with_suffix(".glb.import").is_file(), log)
+                # Successive upgrades must each start from the installed v1 mesh inventory.
+                doc, _ = glb.load_glb(published)
+                self.assertEqual(len(doc["meshes"]), len(glb.load_glb(reference)[0]["meshes"]) + 1)
+                self.assertFalse((generated / "v2.glb").exists())
+                self.assertFalse((generated / "v2.json").exists())
+                cold = self.inspect("runtime", PART)
+                self.assertEqual((cold["trigger"], cold["finish"]), (True, "res://tabletop.tres"))
+                self.assertEqual((cold["diagnostics"], cold["runtime_pending"]), ([], []))
+        before = {p.name: glb.digest(p) for p in generated.iterdir() if p.is_file()}
+        x, y = np.eye(2)
+        spike = room_upgrade._make_box_local(np.zeros(2), .03, .03, x, y, 0., 2.)
+        bad = write_canonical_asset(self.work / "obstruction.glb", spike)
+        rejected = self.inspect("upgrade", sys.executable, MARKS, TRIAL / "raw", "", bad)
+        self.assertNotEqual(rejected["code"], 0)
+        self.assertTrue(any("Upgrade rejected" in msg and "free-space violations" in msg
+                            for msg in rejected["labels"]), rejected)
+        self.assertEqual({p.name: glb.digest(p) for p in generated.iterdir() if p.is_file()}, before)
 
     def test_split_confirmation_and_blocked_revision(self):
         for filename in ("plugin.cfg", "plugin.gd", "panel.gd"):

@@ -1,4 +1,6 @@
 """Unit tests for training-free low-poly asset upgrading and calibrated candidate scoring."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +11,7 @@ import cv2
 import numpy as np
 
 from playlatch import cli
-from playlatch.core import room_export, room_transfer, room_upgrade
+from playlatch.core import glb, room_upgrade
 from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
 from playlatch.core.glb import load_glb
 from playlatch.core.room_transfer import MeshNode, match_room, mesh_nodes, project_scene
@@ -94,6 +96,22 @@ def _write_v1_glb(path, shell_tris, part_name, part_v1_tris, capture_to_gltf):
             node["extras"] = dict(part_id=name)
         doc["nodes"].append(node)
     save_glb(path, doc, binary)
+    return path
+
+
+def write_canonical_asset(path, gltf_triangles):
+    """Center an upright asset, turn it a quarter-turn, and normalize its longest side."""
+    lo, hi = gltf_triangles.min(axis=(0, 1)), gltf_triangles.max(axis=(0, 1))
+    centered = (gltf_triangles - (lo + hi) / 2) / (hi - lo).max()
+    rotated = centered @ np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+    doc = dict(asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0])],
+               nodes=[dict(mesh=0)], accessors=[], bufferViews=[], buffers=[{}])
+    binary = bytearray()
+    colors = np.tile([[42, 115, 210], [192, 75, 32]], (len(rotated), 1))[:len(rotated)]
+    pos, norm, col, idx, _ = room_upgrade._triangles_to_gltf_buffers(rotated, colors, np.eye(4), np.zeros(3))
+    prim = room_upgrade._append_primitive(doc, binary, pos, norm, col, idx, None)
+    doc["meshes"] = [dict(primitives=[prim])]
+    glb.save_glb(path, doc, binary)
     return path
 
 
@@ -222,6 +240,136 @@ class RoomUpgradeTests(unittest.TestCase):
         manifest = match_room(v2, selection, source, v1_glb=v1)
         sb = manifest["parts"][0]["source_backed"]
         self.assertEqual((sb["status"], sb["blocked"]), ("matched_unique", False))
+
+    def test_indexed_interleaved_colors_and_material_fallback(self):
+        # Both triangles in the fan share vertices; consecutive triples would give different colors.
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], "<f4")
+        rgba = np.array([[1, 0, 0, 0], [0, 1, 0, .5], [0, 0, 1, 1], [1, 1, 1, 1]])
+        for dtype, component, width in [("u1", 5121, 3), ("<u2", 5123, 4), ("<f4", 5126, 3)]:
+            with self.subTest(component=component):
+                doc = dict(asset={"version": "2.0"}, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+                           accessors=[], bufferViews=[], buffers=[{}],
+                           materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1, 0, 1, 1]))])
+                binary = bytearray()
+                pos = glb.append_array(doc, binary, vertices, "VEC3", 5126, 34962)
+                idx = glb.append_array(doc, binary, np.array([2, 0, 1, 3], "<u2"), "SCALAR", 5123, 34963)
+                # Four bytes of leading padding followed by up to four components in every record.
+                pad = 4 // np.dtype(dtype).itemsize
+                packed = np.zeros((4, pad + 4), dtype=dtype)
+                maximum = np.iinfo(dtype).max if component != 5126 else 1.
+                packed[:, pad:pad + width] = rgba[:, :width] * maximum
+                col = glb.append_array(doc, binary, packed, f"VEC{width}", component, 34962)
+                doc["accessors"][col].update(byteOffset=4, normalized=component != 5126)
+                doc["bufferViews"][-1]["byteStride"] = packed.strides[0]
+                colored = dict(attributes=dict(POSITION=pos, COLOR_0=col), indices=idx, mode=6, material=0)
+                plain = dict(attributes=dict(POSITION=pos), mode=5, material=0)
+                doc["meshes"] = [dict(primitives=[colored, plain])]
+                path = self.work / "colors.glb"
+                glb.save_glb(path, doc, binary)
+                candidate = room_upgrade.load_candidate_glb(path, np.eye(4))
+                np.testing.assert_array_equal(candidate.rgb, [[156, 156, 156], [156, 213, 213],
+                                                              [255, 0, 255], [255, 0, 255]])
+                self.assertEqual(candidate.rgb.dtype, np.uint8)
+
+    def canonical_table_fixture(self):
+        center = np.array([1.6, 0.7])
+        x, y = np.eye(2)
+        slab = room_upgrade._make_box_local(center, 1.8, 0.9, x, y, -0.04, 0.)
+        legs = [room_upgrade._make_box_local(center + [sx * .77, sy * .31], .09, .09, x, y, -.75, -.04)
+                for sx in (-1, 1) for sy in (-1, 1)]
+        table = np.concatenate([slab, *legs])
+        offset = np.r_[center, 0.]
+        eyes = np.array([[-.2, -1.6, 1.3], [2.2, -.4, .35], [.3, 1.8, .35], [-2.1, .5, .4]]) + offset
+        source, selection, tf = _build_synthetic_room(self.work, "Table", table, self.floor_tris, eyes,
+                                                     offset + [0, 0, -.2])
+        v1 = _write_v1_glb(self.work / "v1.glb", self.floor_tris, "Table", slab, tf)
+        return source, selection, tf, v1, table
+
+    def test_canonical_table_alignment_color_and_transfer(self):
+        source, selection, tf, v1, table = self.canonical_table_fixture()
+        asset = write_canonical_asset(self.work / "studio table.glb", table @ tf[:3, :3].T)
+        v2 = self.work / "v2.glb"
+        report = room_upgrade.upgrade_room(v1, selection, source, v2, extra_candidates={"Table": [asset]},
+                                           heal_floor=True)
+        part, = report["parts"]
+        winner = next(c for c in part["candidates"] if c["recipe"] == part["selected_recipe"])
+        self.assertEqual(winner["metadata"]["source_glb"], str(asset))
+        align = winner["metadata"]["alignment"]
+        self.assertEqual((align["mode"], align["grounded"], winner["accepted"]), ("auto_sim3", True, True))
+        self.assertAlmostEqual(align["scale"], 1.8, places=4)
+        self.assertAlmostEqual(abs(align["yaw_deg"]), 90., places=3)
+        self.assertGreaterEqual(winner["views_with_depth"], 2)
+        self.assertEqual(winner["tot_fs_violation_ratio"], 0.)
+        self.assertEqual(report["healed_floor_faces"], 2)
+        nodes = mesh_nodes(*load_glb(v2), tf)
+        np.testing.assert_allclose(nodes[-1].triangles.min(axis=(0, 1)), table.min(axis=(0, 1)), atol=.001)
+        np.testing.assert_allclose(nodes[-1].triangles.max(axis=(0, 1)), table.max(axis=(0, 1)), atol=.001)
+        self.assertEqual(len(nodes[0].triangles), len(self.floor_tris) + 2)
+        doc, binary = load_glb(v2)
+        target = doc["meshes"][doc["nodes"][2]["mesh"]]["primitives"][0]
+        colors = glb.array(doc, binary, target["attributes"]["COLOR_0"])[::3, :3]
+        np.testing.assert_allclose(colors[:2], glb.srgb_to_linear(np.array([[42, 115, 210], [192, 75, 32]])))
+        self.assertEqual(match_room(v2, selection, source, v1_glb=v1)["parts"][0]["source_backed"]["status"],
+                         "matched_unique")
+
+    def test_canonical_obstruction_rejected_in_every_pose(self):
+        source, selection, tf, v1, table = self.canonical_table_fixture()
+        x, y = np.eye(2)
+        obstruction = room_upgrade._make_box_local(np.array([1.6, -.3]), 1.5, 2., x, y, -.72, -.05)
+        asset = write_canonical_asset(self.work / "blocked.glb", np.concatenate([table, obstruction]) @ tf[:3, :3].T)
+        report = room_upgrade.upgrade_room(v1, selection, source, self.work / "v2.glb",
+                                           extra_candidates={"Table": [asset]})
+        part, = report["parts"]
+        entries = [c for c in part["candidates"] if c["metadata"].get("source_glb") == str(asset)]
+        self.assertGreaterEqual(len(entries), 4)
+        self.assertFalse(any(c["accepted"] for c in entries), entries)
+        self.assertGreater(max(c["tot_fs_violation_ratio"] for c in entries), .12)
+        self.assertGreater(max(c["ext_fs_violation_ratio"] for c in entries), .20)
+        self.assertFalse(part["selected_recipe"].startswith("external:"))
+
+    def test_obstruction_inside_reference_bounds_fails_secondary_views(self):
+        _, _, tf, _, table = self.canonical_table_fixture()
+        center = np.array([1.6, .7])
+        eyes = np.array([[.01, -.01, 2.15], [2.2, -.4, .35], [.3, 1.8, .35], [-2.1, .5, .4]]) + np.r_[center, 0.]
+        source, selection, _ = _build_synthetic_room(self.work, "Table", table, self.floor_tris, eyes,
+                                                      np.r_[center, -.2])
+        v1 = _write_v1_glb(self.work / "complete.glb", self.floor_tris, "Table", table, tf)
+        block = room_upgrade._make_box_local(center, 1.75, .88, *np.eye(2), -.75, -.04)
+        asset = write_canonical_asset(self.work / "solid.glb", np.concatenate([table, block]) @ tf[:3, :3].T)
+        report = room_upgrade.upgrade_room(v1, selection, source, self.work / "v2.glb",
+                                           extra_candidates={"Table": [asset]})
+        entries = [c for c in report["parts"][0]["candidates"] if c["metadata"].get("source_glb")]
+        # From above the tabletop is exact. Side views see through the true legs.
+        top_matches = [c for c in entries if c["status"] == "matched_unique"]
+        self.assertTrue(top_matches)
+        self.assertTrue(all(c["tot_fs_violation_ratio"] > .12 and c["metadata"]["alignment"]["grounded"]
+                            for c in top_matches))
+        self.assertFalse(any(c["accepted"] for c in entries))
+
+    def test_polycam_cli_upgrade_with_canonical_candidate(self):
+        source, selection, tf, v1, table = self.canonical_table_fixture()
+        raw = self.work / "studio"
+        raw.mkdir()
+        frames = []
+        for i in source.registered_stamps():
+            obs = source.observation(i)
+            image, depth = f"rgb-{i}.png", f"depth-{i}.png"
+            cv2.imwrite(str(raw / image), cv2.cvtColor(obs.rgb, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(raw / depth), np.rint(obs.depth_m * 1000).astype(np.uint16))
+            frames.append(dict(file_path=image, depth_file_path=depth, timestamp=i,
+                               transform_matrix=np.linalg.inv(obs.world_to_cam).tolist()))
+        (raw / "transforms.json").write_text(json.dumps(dict(fl_x=90, fl_y=90, cx=64, cy=48, w=128, h=96,
+                                                             coordinate_convention="opencv", frames=frames)))
+        marks = self.work / "selection.json"
+        marks.write_text(json.dumps(selection))
+        asset = write_canonical_asset(self.work / "studio table.glb", table @ tf[:3, :3].T)
+        report = self.work / "report.json"
+        with redirect_stdout(StringIO()):
+            rc = cli.main(["upgrade-room", str(v1), str(marks), str(raw), str(self.work / "v2.glb"),
+                           "--candidate", f"Table={asset}", "--report", str(report), "--format", "polycam"])
+        self.assertEqual(rc, 0)
+        part, = json.loads(report.read_text())["parts"]
+        self.assertTrue(part["selected_recipe"].startswith("external:studio table@"), part)
 
     def test_cli_upgrade_room_routing_and_report(self):
         report_path = self.work / "report.json"

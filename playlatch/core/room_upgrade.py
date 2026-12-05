@@ -6,7 +6,7 @@ PlayLatch's cross-topology room_transfer gate. External/agentic or neural candid
 meshes can be supplied via extra_candidates and ranked with the exact same verifier.
 """
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from time import perf_counter
@@ -14,10 +14,12 @@ from time import perf_counter
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy.spatial import cKDTree
 
 from .capture import CaptureSource
 from .glb import append_array, digest, load_glb, save_glb, srgb_to_linear
 from .room_transfer import (
+    _accessor,
     _reference,
     _sample_observing_views,
     _verify_completion_freespace,
@@ -37,6 +39,66 @@ class UpgradeCandidate:
     metadata: dict | None = None
 
 
+def _srgb_bytes(linear):
+    linear = np.clip(linear, 0.0, 1.0)
+    srgb = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
+    return np.rint(srgb * 255).astype(np.uint8)
+
+
+def _color_buffer(doc, binary, accessor, count, width, dtype):
+    view = doc["bufferViews"][accessor["bufferView"]]
+    return np.ndarray((count, width), dtype, buffer=binary,
+                      offset=view.get("byteOffset", 0) + accessor.get("byteOffset", 0),
+                      strides=(view.get("byteStride", width * dtype.itemsize), dtype.itemsize))
+
+
+def _vertex_colors(doc, binary, acc):
+    dtype = np.dtype({5121: "u1", 5123: "<u2", 5126: "<f4"}[acc["componentType"]])
+    width = {"VEC3": 3, "VEC4": 4}[acc["type"]]
+    if "bufferView" in acc:
+        colors = _color_buffer(doc, binary, acc, acc["count"], width, dtype)
+    else:
+        colors = np.zeros((acc["count"], width), dtype)
+    if "sparse" in acc:
+        sparse = acc["sparse"]
+        indices = sparse["indices"]
+        index_type = np.dtype({5121: "u1", 5123: "<u2", 5125: "<u4"}[indices["componentType"]])
+        rows = _color_buffer(doc, binary, indices, sparse["count"], 1, index_type).ravel()
+        colors = colors.copy()
+        colors[rows] = _color_buffer(doc, binary, sparse["values"], sparse["count"], width, dtype)
+    return colors[:, :3]
+
+
+def _primitive_colors(doc, binary, prim, default_rgb):
+    attrs = prim["attributes"]
+    indices = (_accessor(doc, binary, prim["indices"]).ravel() if "indices" in prim
+               else np.arange(doc["accessors"][attrs["POSITION"]]["count"]))
+    mode = prim.get("mode", 4)
+    if mode == 4:
+        faces = indices.reshape(-1, 3)
+    else:
+        # Winding alternates on strips, but has no effect on the mean color.
+        first = indices[:-2] if mode == 5 else np.repeat(indices[:1], max(0, len(indices) - 2))
+        faces = np.column_stack((first, indices[1:-1], indices[2:]))
+    if "COLOR_0" in attrs:
+        acc = doc["accessors"][attrs["COLOR_0"]]
+        colors = _vertex_colors(doc, binary, acc)
+        linear = colors[faces].mean(axis=1)
+        if colors.dtype.kind == "u":
+            if not acc.get("normalized"):
+                raise ValueError("Integer vertex colors must be normalized")
+            linear /= np.iinfo(colors.dtype).max
+        return _srgb_bytes(linear)
+
+    rgb = default_rgb
+    if "material" in prim:
+        mat = doc["materials"][prim["material"]]
+        factor = mat.get("pbrMetallicRoughness", {}).get("baseColorFactor")
+        if factor is not None:
+            rgb = _srgb_bytes(factor[:3])
+    return np.tile(np.asarray(rgb, np.uint8), (len(faces), 1))
+
+
 def load_candidate_glb(path, capture_to_gltf, *, recipe=None, default_rgb=(205, 198, 188),
                        is_floor_standing=True, is_completed_3d=True):
     """Load an external GLB (from Blender bpy, an agent, or a 3D model) as an UpgradeCandidate."""
@@ -46,30 +108,11 @@ def load_candidate_glb(path, capture_to_gltf, *, recipe=None, default_rgb=(205, 
     if not nodes:
         raise ValueError(f"External candidate GLB contains no physical triangles: {path}")
     tris = np.concatenate([n.triangles for n in nodes], axis=0)
-    # Read baseColorFactor per primitive when available so multi-material assets keep their colors.
-    face_colors = []
-    materials = doc.get("materials", [])
-    for n in nodes:
-        node_doc = doc["nodes"][n.index]
-        for prim in doc["meshes"][node_doc["mesh"]]["primitives"]:
-            if prim.get("mode", 4) in (0, 1, 2, 3):
-                continue
-            mat_i = prim.get("material")
-            rgb = default_rgb
-            if mat_i is not None and 0 <= mat_i < len(materials):
-                factor = materials[mat_i].get("pbrMetallicRoughness", {}).get("baseColorFactor")
-                if factor and len(factor) >= 3:
-                    lin = np.clip(np.asarray(factor[:3], float), 0.0, 1.0)
-                    srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * (lin ** (1.0 / 2.4)) - 0.055)
-                    rgb = tuple(int(np.clip(round(c * 255.0), 0, 255)) for c in srgb)
-            # Count triangles in this primitive
-            pos_count = doc["accessors"][prim["attributes"]["POSITION"]]["count"]
-            idx_count = doc["accessors"][prim["indices"]]["count"] if "indices" in prim else pos_count
-            mode = prim.get("mode", 4)
-            n_faces = idx_count // 3 if mode == 4 else max(0, idx_count - 2)
-            if n_faces:
-                face_colors.append(np.tile(np.asarray(rgb, dtype=np.uint8), (n_faces, 1)))
-    colors = np.vstack(face_colors) if face_colors and sum(len(c) for c in face_colors) == len(tris) else default_rgb
+    colors = np.concatenate([
+        _primitive_colors(doc, binary, prim, default_rgb)
+        for n in nodes for prim in doc["meshes"][doc["nodes"][n.index]["mesh"]]["primitives"]
+        if prim.get("mode", 4) >= 4
+    ])
     return UpgradeCandidate(
         recipe=recipe or f"external:{path.stem}",
         triangles=tris,
@@ -228,18 +271,126 @@ def _make_hollow_bin_local(center_xy, w, h, axis_x, axis_y, z0, z1, wall=0.028, 
     return v[np.asarray(faces, np.int32)]
 
 
-def _estimate_local_floor(shell_local, center_xy, lateral_span, z_low):
+def _estimate_local_floor(shell_local, center_xy, lateral_span, z_low, *, allow_contact=False):
     """Estimate the local supporting floor height beneath a part from RoomShell vertices."""
     if not len(shell_local):
         return None
     dist = np.linalg.norm(shell_local[:, :2] - center_xy, axis=1)
-    near = shell_local[dist < max(0.9, 0.9 * lateral_span)]
+    nearby = dist < max(0.9, 0.9 * lateral_span)
+    if allow_contact:
+        # Volumetric references may already include the base. Use local horizontal
+        # shell faces to distinguish a supporting surface from a band of wall vertices.
+        a, b, c = shell_local.reshape(-1, 3, 3).transpose(1, 0, 2)
+        normals = np.cross(b - a, c - a)
+        horizontal = abs(normals[:, 2]) > .9 * np.linalg.norm(normals, axis=1)
+        contact = nearby & horizontal.repeat(3) & (abs(shell_local[:, 2] - z_low) <= .08)
+        if contact.sum() >= 3:
+            return float(np.median(shell_local[contact, 2]))
+    near = shell_local[nearby]
     below = near[(near[:, 2] < z_low - 0.35) & (near[:, 2] > z_low - 1.25)]
     if len(below) < 25:
         below = shell_local[(shell_local[:, 2] < z_low - 0.35) & (shell_local[:, 2] > z_low - 1.25)]
     if len(below) < 25:
         return None
     return float(np.percentile(below[:, 2], 15))
+
+
+def _yaw_matrix(angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, -s], [s, c]])
+
+
+def _refine_horizontal(tree, measured, yaw, scale, shift):
+    """Fit measured points to the candidate surface without pulling unseen supports toward the scan."""
+    rotation = _yaw_matrix(yaw)
+    for _ in range(10):
+        query = (measured - shift) / scale
+        query[:, :2] = query[:, :2] @ rotation
+        distance, index = tree.query(query)
+        keep = distance <= np.percentile(distance, 80)
+        source = tree.data[index[keep], :2] * scale
+        target = measured[keep, :2]
+        a = source - source.mean(axis=0)
+        b = target - target.mean(axis=0)
+        dot = (a * b).sum()
+        cross = (a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum()
+        if abs(dot) + abs(cross) < 1e-12:
+            break
+        new_yaw = np.arctan2(cross, dot)
+        rotation = _yaw_matrix(new_yaw)
+        new_xy = target.mean(axis=0) - source.mean(axis=0) @ rotation.T
+        converged = np.linalg.norm(new_xy - shift[:2]) < 1e-5 and abs(new_yaw - yaw) < 1e-5
+        yaw, shift[:2] = new_yaw, new_xy
+        if converged:
+            break
+    return yaw, shift
+
+
+def align_external_candidate(candidate, v1_node, shell_node, part, capture_to_gltf) -> list[UpgradeCandidate]:
+    """Register an upright asset against a partial observation in capture-world metres."""
+    basis = _up_basis(capture_to_gltf)
+    ref = v1_node.triangles.reshape(-1, 3)
+    src = candidate.triangles.reshape(-1, 3)
+    ref_diag = np.linalg.norm(np.ptp(ref, axis=0))
+    src_diag = np.linalg.norm(np.ptp(src, axis=0))
+    delta = (src.min(0) + src.max(0) - ref.min(0) - ref.max(0)) / 2
+    candidates = []
+    transforms = []
+    if ref_diag > 0 and 0.45 <= src_diag / ref_diag <= 2.2 and np.linalg.norm(delta) <= 0.6 * ref_diag:
+        identity = dict(mode="original", scale=1., yaw_deg=0., translation_m=[0., 0., 0.],
+                        grounded=False)
+        candidates.append(replace(candidate, metadata={**(candidate.metadata or {}), "alignment": identity}))
+        transforms.append(np.array([1., 1., 0., 0., 0., 0.]))
+
+    measured = _to_local(ref, basis)
+    local = _to_local(src, basis)
+    center, w, h, axis, _ = _fit_obb_2d(measured[:, :2])
+    origin, sw, sh, src_axis, _ = _fit_obb_2d(local[:, :2], trim_pct=0)
+    z0, top = np.percentile(measured[:, 2], [4, 96])
+    bottom = local[:, 2].min()
+    height = np.ptp(local[:, 2])
+    floor = None
+    if shell_node is not None and candidate.is_floor_standing:
+        shell = _to_local(shell_node.triangles.reshape(-1, 3), basis)
+        floor = _estimate_local_floor(shell, center, w, z0, allow_contact=(top - z0 >= .25 * w))
+    footprint_scale = np.hypot(w, h) / np.hypot(sw, sh)
+    # A tabletop-only asset should stay at the observed top even if a floor is visible below.
+    grounded = floor is not None and height * footprint_scale >= 0.5 * (top - floor)
+    scales = [("footprint", footprint_scale)]
+    target_height = top - (floor if grounded else z0)
+    if height > 1e-6 and target_height > 1e-6:
+        height_scale = target_height / height
+        if not np.isclose(height_scale, footprint_scale, rtol=0.01):
+            scales.append(("height", height_scale))
+
+    # Bound nearest-neighbor work independently of mesh resolution. Include face
+    # interiors and edge midpoints so coarse assets also offer correspondence points.
+    triangles = local.reshape(-1, 3, 3)
+    triangles = triangles[::max(1, int(np.ceil(len(triangles) / 2048)))]
+    samples = np.vstack((triangles.reshape(-1, 3), triangles.mean(axis=1),
+                         ((triangles + np.roll(triangles, 1, axis=1)) / 2).reshape(-1, 3)))
+    tree = cKDTree(samples)
+    measured = measured[::max(1, int(np.ceil(len(measured) / 2048)))]
+    base_yaw = np.arctan2(axis[1], axis[0]) - np.arctan2(src_axis[1], src_axis[0])
+    for quarter in range(4):
+        initial = base_yaw + quarter * np.pi / 2
+        for fit, scale in scales:
+            xy = center - origin @ _yaw_matrix(initial).T * scale
+            dz = floor - bottom * scale if grounded else top - local[:, 2].max() * scale
+            yaw, shift = _refine_horizontal(tree, measured, initial, scale, np.array([*xy, dz]))
+            key = np.array([scale, np.cos(yaw), np.sin(yaw), *shift])
+            if any(np.allclose(key, old, rtol=0, atol=1e-5) for old in transforms):
+                continue
+            transforms.append(key)
+            aligned = local * scale
+            aligned[:, :2] = aligned[:, :2] @ _yaw_matrix(yaw).T
+            world = _to_world(aligned + shift, basis).reshape(-1, 3, 3)
+            alignment = dict(mode="auto_sim3", scale=float(scale), yaw_deg=float(np.rad2deg(yaw)),
+                             translation_m=_to_world(shift, basis).tolist(), grounded=bool(grounded))
+            candidates.append(replace(candidate, recipe=f"{candidate.recipe}@yaw{quarter * 90}-{fit}",
+                                      triangles=world, is_floor_standing=grounded,
+                                      metadata={**(candidate.metadata or {}), "alignment": alignment}))
+    return candidates
 
 
 def _sample_part_color(node, part, source: CaptureSource):
@@ -446,6 +597,14 @@ def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, re
     iou = float((recall * precision) / max(1e-9, recall + precision - recall * precision)) if (recall > 0 and precision > 0) else 0.0
 
     accepted = decision["status"] == "matched_unique" and not decision["blocked"]
+    reason = decision["reason"]
+    if accepted and decision["recipients"] != [orig.index]:
+        accepted = False
+        reason = "Transfer matched a different node than the proposed replacement."
+    if accepted and (candidate.metadata or {}).get("source_glb") and not fs["verified"]:
+        accepted = False
+        reason = (f"External asset failed multi-view free-space verification across "
+                  f"{fs['views_with_depth']} views with measured depth.")
     # Composite ranking score: prioritize accepted, high depth agreement & silhouette IoU,
     # low free-space violation, plus a modest bonus for verified full 3D completion over thin slabs.
     completion_bonus = 0.08 if (accepted and candidate.is_completed_3d and fs["tot_fs_violation_ratio"] <= 0.12) else 0.0
@@ -461,7 +620,7 @@ def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, re
         faces=int(len(candidate.triangles)),
         accepted=accepted,
         status=decision["status"],
-        reason=decision["reason"],
+        reason=reason,
         completion_verified=bool(metric.get("completion_verified", False)),
         recall=round(recall, 4),
         precision=round(precision, 4),
@@ -617,7 +776,7 @@ def upgrade_room(
         Optional subset of part names to upgrade (default: all physical parts).
     heal_floor : bool
         If True, add a flat walkable floor patch in RoomShell beneath floor-standing upgrades.
-    extra_candidates : dict[str, Sequence[UpgradeCandidate]] | None
+    extra_candidates : dict[str, Sequence[UpgradeCandidate | Path | str]] | None
         Optional externally generated candidates (e.g. from a VLM/Blender agent or neural model)
         keyed by part name, evaluated through the same calibrated multi-view verifier.
     """
@@ -662,7 +821,9 @@ def upgrade_room(
         if extra_candidates and name in extra_candidates:
             for item in extra_candidates[name]:
                 if isinstance(item, (str, Path)):
-                    candidates.append(load_candidate_glb(item, transform))
+                    item = load_candidate_glb(item, transform)
+                if (item.metadata or {}).get("source_glb"):
+                    candidates.extend(align_external_candidate(item, v1_node, shell_node, part, transform))
                 else:
                     candidates.append(item)
 
