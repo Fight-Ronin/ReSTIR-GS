@@ -56,29 +56,45 @@ vec3 toon(vec2 uv, vec2 pixel, mat4 inv_proj) {
     return mix(shaded, vec3(0.012, 0.009, 0.018), ink(uv, pixel, inv_proj) * 0.9);
 }
 
-vec3 painterly(vec2 uv, vec2 pixel, vec2 screen_pixel) {
+vec3 painterly(vec2 uv, vec2 pixel, vec2 screen_pixel, vec2 viewport) {
+    // Resolution-independent brush footprint so Retina/HiDPI displays keep bold strokes.
+    float stroke = max(1.0, viewport.y / 360.0);
+    vec2 step_uv = pixel * stroke * 1.35;
     float best_variance = 1e20;
+    float worst_variance = 0.0;
     vec3 best = vec3(0.0);
     for (int q = 0; q < 4; q++) {
         vec2 quadrant = vec2((q % 2 == 0) ? -1.0 : 1.0, (q < 2) ? -1.0 : 1.0);
         vec3 sum = vec3(0.0);
         vec3 squares = vec3(0.0);
-        for (int y = 0; y <= 2; y++) {
-            for (int x = 0; x <= 2; x++) {
-                vec3 c = textureLod(scene_color, uv + quadrant * vec2(float(x), float(y)) * pixel, 0.0).rgb;
+        for (int y = 0; y <= 3; y++) {
+            for (int x = 0; x <= 3; x++) {
+                vec2 sample_uv = clamp(uv + quadrant * vec2(float(x), float(y)) * step_uv,
+                                       0.5 * pixel, vec2(1.0) - 0.5 * pixel);
+                vec3 c = textureLod(scene_color, sample_uv, 0.0).rgb;
                 sum += c;
-                squares += c*c;
+                squares += c * c;
             }
         }
-        vec3 mean = sum / 9.0;
-        float variance = dot(max(squares / 9.0 - mean*mean, vec3(0.0)), vec3(1.0));
+        vec3 mean = sum / 16.0;
+        float variance = dot(max(squares / 16.0 - mean * mean, vec3(0.0)), vec3(1.0));
+        worst_variance = max(worst_variance, variance);
         if (variance < best_variance) {
             best = mean;
             best_variance = variance;
         }
     }
-    float canvas = sin(screen_pixel.x * 1.7) * cos(screen_pixel.y * 2.1);
-    return best * vec3(1.09, 1.00, 0.88) * (1.0 + 0.018 * canvas) + vec3(0.017, 0.010, 0.005);
+    // Split-tone oil palette: cool slate shadows, warm ochre highlights, stronger chroma.
+    float luma = dot(best, LUMA);
+    vec3 vivid = max(mix(vec3(luma), best, 1.38), vec3(0.0));
+    vec3 graded = mix(vivid * vec3(0.84, 0.90, 1.08), vivid * vec3(1.16, 1.03, 0.84), smoothstep(0.08, 0.65, luma));
+    // Gouache/watercolor pigment pooling along stroke boundaries.
+    float edge_pigment = smoothstep(0.008, 0.06, worst_variance - best_variance);
+    graded *= 1.0 - 0.34 * edge_pigment;
+    // Woven canvas grain scaled to virtual pixels so it remains visible on HiDPI screens.
+    vec2 p = screen_pixel / stroke;
+    float weave = 0.5 * sin(p.x * 1.45 + 0.35 * sin(p.y * 0.6)) + 0.5 * cos(p.y * 1.55);
+    return graded * (1.0 + 0.055 * weave) + vec3(0.022, 0.015, 0.008);
 }
 
 const int BAYER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -100,7 +116,7 @@ void fragment() {
     if (style == 1) {
         ALBEDO = toon(SCREEN_UV, pixel, INV_PROJECTION_MATRIX);
     } else if (style == 2) {
-        ALBEDO = painterly(SCREEN_UV, pixel, FRAGCOORD.xy);
+        ALBEDO = painterly(SCREEN_UV, pixel, FRAGCOORD.xy, VIEWPORT_SIZE);
     } else {
         ALBEDO = retro(SCREEN_UV, VIEWPORT_SIZE, INV_PROJECTION_MATRIX);
     }
