@@ -288,3 +288,92 @@ class RoomTransferTests(unittest.TestCase):
         self.assertEqual((multi_drum["status"], multi_drum["recipients"]), ("rejected_overscope", []))
         self.assertFalse(multi_drum["metrics"][-1]["completion_check"]["verified"])
         self.assertGreater(multi_drum["metrics"][-1]["completion_check"]["ext_fs_violation_ratio"], 0.50)
+
+    def test_distance_adaptive_depth_margin_scales_at_long_range(self):
+        # At z=5.0m, adaptive margin is max(0.08, 0.03*5.0) = 0.15m: 0.12m noise passes, 0.18m fails.
+        far_quad = quad(-1.25, 1.25, -1.25, 1.25, 5.0)
+        nodes = [MeshNode(5, "FarWall", None, far_quad)]
+        proj = project_scene(nodes, self.k, np.eye(4), (65, 65))
+        res_ok = decide_part(nodes, self.selection, np.full((65, 65), 5.12), proj)
+        res_bad = decide_part(nodes, self.selection, np.full((65, 65), 5.18), proj)
+        self.assertEqual(res_ok["status"], "matched_unique")
+        self.assertEqual(res_bad["status"], "unresolved")
+
+    def test_depth_discontinuity_edge_filter_prevents_thin_frame_false_positive(self):
+        from playlatch.core.room_transfer import _verify_completion_freespace
+
+        # Thin horizontal rail (height 0.16m) at z=2.0m above background at z=3.5m.
+        rail = MeshNode(7, "Rail", "Rail", quad(-0.5, 0.5, -0.08, 0.08, 2.0))
+        nodes = [self.shell, rail]
+        proj = project_scene(nodes, self.k, np.eye(4), (65, 65))
+        # Observed depth matches rail center, but 1px silhouette border leaks background depth 3.5m.
+        depth, face, owners = proj
+        is_rail = (face >= 0) & (owners[np.maximum(face, 0)] == 1)
+        z_obs = np.where(is_rail, 2.0, 3.5)
+        # Erode rail mask by 1px to simulate 1px low-res sensor edge dilation of background depth.
+        inner = is_rail.copy()
+        inner[1:-1, 1:-1] &= (is_rail[:-2, 1:-1] & is_rail[2:, 1:-1]
+                              & is_rail[1:-1, :-2] & is_rail[1:-1, 2:])
+        z_obs[is_rail & ~inner] = 3.5
+        ref = dict(bbox_min=[-0.5, -0.08, 2.0], bbox_max=[0.5, 0.08, 2.0])
+        res = _verify_completion_freespace(nodes, 1, ref, [(z_obs, proj), (z_obs, proj)])
+        self.assertTrue(res["verified"], res)
+        self.assertLess(res["tot_fs_violation_ratio"], 0.05)
+
+    def test_view_balanced_freespace_blocks_near_view_dilution(self):
+        from playlatch.core.room_transfer import _verify_completion_freespace
+
+        # View 0: huge near-top view (4000 px, 0% violation).
+        # Views 1 & 2: smaller side views (100 px each, 50% violation).
+        # Total pixel ratio is only 100/4200 = 2.4%, which would pass an unweighted pixel sum,
+        # but mean_view_fs_ratio = (0 + 0.5 + 0.5)/3 = 0.333 > 0.15 MUST block it!
+        node = MeshNode(7, "Box", "Box", quad(-0.5, 0.5, -0.5, 0.5, 2.0))
+        nodes = [self.shell, node]
+        ref = dict(bbox_min=[-0.5, -0.5, 2.0], bbox_max=[0.5, 0.5, 2.0])
+
+        def fake_view(h, w, box_h, box_w, bad_rows):
+            depth = np.full((h, w), np.inf)
+            face = np.full((h, w), -1, int)
+            owners = np.array([0, 0, 1, 1], int)
+            depth[:box_h, :box_w] = 2.0
+            face[:box_h, :box_w] = 2
+            z = np.full((h, w), 2.0)
+            if bad_rows > 0:
+                # Place violation strictly inside the interior (away from any depth edge)
+                z[:bad_rows, :box_w] = 3.0
+            return z, (depth, face, owners)
+
+        v_big = fake_view(80, 80, 64, 64, 0)       # 4096 px, 0% fs
+        v_side1 = fake_view(30, 30, 10, 10, 10)    # 100 px, 100% fs (smooth 3.0m floor)
+        v_side2 = fake_view(30, 30, 10, 10, 10)    # 100 px, 100% fs (smooth 3.0m floor)
+        res = _verify_completion_freespace(nodes, 1, ref, [v_big, v_side1, v_side2])
+        self.assertLess(res["tot_fs_violation_ratio"], 0.10)
+        self.assertGreater(res["mean_view_fs_ratio"], 0.50)
+        self.assertFalse(res["verified"], res)
+
+    def test_symmetry_robust_relocation_recovers_45deg_rotated_square_frame(self):
+        # Square tabletop with a small asymmetric corner tab (PCA axes 0 & 1 nearly equal!)
+        # rotated by 45 degrees and translated 1.0m.
+        work = Path(self.enterContext(TemporaryDirectory()))
+        v1, v2 = work / "v1.glb", work / "v2.glb"
+        view = ViewObservation(0, (65, 65), self.k, np.eye(4), np.zeros((65, 65, 3)), np.full((65, 65), 2.0))
+        source = InMemoryCaptureSource([view])
+        square = np.concatenate([quad(-0.3, 0.3, -0.3, 0.3, 2.0), quad(0.25, 0.36, 0.20, 0.30, 2.0)])
+        faces = np.arange(square.size // 3).reshape(-1, 3)
+        part = room_export.MeshPart("Square", square.reshape(-1, 3), faces,
+                                    np.tile([0.0, 0.0, 1.0], (len(faces), 1)),
+                                    np.full((len(faces), 3), 127, np.uint8))
+        room_export.write_mesh(v1, [part], np.eye(4))
+        doc, binary = glb.load_glb(v1)
+        node = doc["nodes"][1]
+        node["name"] = "MovedSquare"
+        del node["extras"]["part_id"]
+        angle = np.deg2rad(45.0)
+        node.update(translation=[1.0, 0.0, 0.0], rotation=[0.0, 0.0, np.sin(angle / 2), np.cos(angle / 2)])
+        glb.save_glb(v2, doc, binary)
+        sel = dict(capture="studio", parts=[dict(name="Square", fit_stamp=0,
+                                                 outline=[[26, 26], [38, 26], [38, 38], [26, 38]])])
+        decision = match_room(v2, sel, source, v1_glb=v1)["parts"][0]["source_backed"]
+        self.assertEqual(decision["status"], "matched_relocated")
+        self.assertAlmostEqual(decision["relocation"]["rotation_deg"], 45.0, places=2)
+        self.assertLess(decision["relocation"]["rms_m"], 1e-4)

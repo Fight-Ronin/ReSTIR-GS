@@ -181,6 +181,26 @@ def _within_completion_envelope(node, reference, capture_to_gltf=None):
     return True
 
 
+def _depth_margin(z, base_margin=0.08):
+    """Distance-adaptive depth tolerance: base_margin nearby, scaling linearly at range."""
+    return np.maximum(base_margin, 0.03 * np.asarray(z, float))
+
+
+def _min_neighbor_depth(z):
+    """Minimum valid observed depth in each pixel's 3x3 neighborhood (1px silhouette tolerance)."""
+    z = np.asarray(z, float)
+    valid = z > 0
+    if not valid.any():
+        return np.full(z.shape, np.inf)
+    z_lo = np.where(valid, z, np.inf)
+    pad = np.pad(z_lo, 1, mode="constant", constant_values=np.inf)
+    nb_lo = np.full(z.shape, np.inf)
+    for dy in range(3):
+        for dx in range(3):
+            nb_lo = np.minimum(nb_lo, pad[dy:dy + z.shape[0], dx:dx + z.shape[1]])
+    return nb_lo
+
+
 def _verify_completion_freespace(nodes, node_idx, reference, view_projections, *, depth_margin=0.08):
     """Check across calibrated views that completed geometry does not intrude into observed free space."""
     low = np.array(reference["bbox_min"], float)
@@ -189,35 +209,49 @@ def _verify_completion_freespace(nodes, node_idx, reference, view_projections, *
     outside_tri = ((node.triangles < low - 0.08) | (node.triangles > high + 0.08)).any(axis=(1, 2))
     face_offset = sum(len(n.triangles) for n in nodes[:node_idx])
     tot_seen = tot_fs = ext_seen = ext_fs = ext_ok = views_with_depth = 0
+    per_view_fs_ratios = []
     for z, (depth, face, owners) in view_projections:
         hit = face >= 0
         is_node = np.zeros(face.shape, bool)
         is_node[hit] = owners[face[hit]] == node_idx
         valid = is_node & (z > 0)
+        margin = _depth_margin(z, depth_margin)
+        nb_lo = _min_neighbor_depth(z)
+        # A true free-space intrusion must sit strictly in front of observed depth even after
+        # 1-pixel silhouette tolerance (excusing low-res depth-edge halos on thin rails/legs).
+        fs_mask = valid & (depth < z - margin) & (depth < nb_lo - margin)
         seen = int(valid.sum())
+        fs_v = int(fs_mask.sum())
         if seen >= 25:
             views_with_depth += 1
+        if seen >= 40:
+            per_view_fs_ratios.append(float(fs_v / seen))
         tot_seen += seen
-        tot_fs += int((valid & (depth < z - depth_margin)).sum())
+        tot_fs += fs_v
         if outside_tri.any() and is_node.any():
             local_face = np.where(is_node, face - face_offset, -1)
             is_ext = np.zeros(face.shape, bool)
             is_ext[is_node] = outside_tri[local_face[is_node]]
             ext_valid = is_ext & (z > 0)
             ext_seen += int(ext_valid.sum())
-            ext_fs += int((ext_valid & (depth < z - depth_margin)).sum())
-            ext_ok += int((ext_valid & (np.abs(depth - z) <= depth_margin)).sum())
+            ext_fs += int((ext_valid & fs_mask).sum())
+            ext_ok += int((ext_valid & (np.abs(depth - z) <= margin)).sum())
     tot_ratio = float(tot_fs / max(1, tot_seen))
     ext_ratio = float(ext_fs / ext_seen) if ext_seen > 0 else 0.0
     ext_share_of_total = float(ext_fs / max(1, tot_seen))
+    mean_view_fs = float(np.mean(per_view_fs_ratios)) if per_view_fs_ratios else tot_ratio
+    worst_view_fs = float(np.max(per_view_fs_ratios)) if per_view_fs_ratios else tot_ratio
     ext_ok_gate = ext_ratio <= 0.20 or ext_share_of_total <= 0.06
-    verified = bool(views_with_depth >= 2 and tot_ratio <= 0.12 and ext_ok_gate)
+    view_balanced_gate = len(per_view_fs_ratios) < 2 or mean_view_fs <= 0.15
+    verified = bool(views_with_depth >= 2 and tot_ratio <= 0.12 and ext_ok_gate and view_balanced_gate)
     return dict(
         views_checked=len(view_projections),
         views_with_depth=views_with_depth,
         tot_seen_px=tot_seen,
         tot_fs_violation_px=tot_fs,
         tot_fs_violation_ratio=tot_ratio,
+        mean_view_fs_ratio=mean_view_fs,
+        worst_view_fs_ratio=worst_view_fs,
         ext_seen_px=ext_seen,
         ext_fs_violation_px=ext_fs,
         ext_fs_violation_ratio=ext_ratio,
@@ -281,7 +315,7 @@ def decide_part(nodes, part, z, projection, reference=None, *, extra_views=None,
     hit = face >= 0
     owner[hit] = owners[face[hit]]
     mask = _mask(part, z.shape) & (z > 0)
-    valid = hit & mask & (np.abs(z - depth) <= 0.08)
+    valid = hit & mask & (np.abs(z - depth) <= _depth_margin(z, 0.08))
     mask_px = int(mask.sum())
     metrics = []
     face_start = 0
@@ -383,10 +417,24 @@ class _RigidFit:
 
 
 def _register(source, target, tau):
-    """Four proper PCA initializations, scored on both full point sets after ICP."""
-    best = None
+    """Four proper PCA initializations (plus planar symmetry seeds), scored after ICP."""
+    # Detect near-degenerate PCA axis pairs (e.g., round/square tables, ottomans, cylinders)
+    # where the eigenvector angle in the degenerate plane is numerically unstable.
+    ext = np.ptp((source.points - source.center) @ source.axes.T, axis=0)
+    extra_local_rots = [np.eye(3)]
+    if ext[0] > 1e-6 and ext[1] >= 0.85 * ext[0]:
+        for deg in (45.0, 90.0, 135.0):
+            extra_local_rots.append(Rotation.from_euler("z", deg, degrees=True).as_matrix())
+    if ext[1] > 1e-6 and ext[2] >= 0.85 * ext[1]:
+        for deg in (45.0, 90.0, 135.0):
+            extra_local_rots.append(Rotation.from_euler("x", deg, degrees=True).as_matrix())
+    init_rots = []
     for signs in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
-        rotation = (target.axes.T * signs) @ source.axes
+        base = target.axes.T * signs
+        for local_rot in extra_local_rots:
+            init_rots.append(base @ local_rot @ source.axes)
+    best = None
+    for rotation in init_rots:
         offset = target.center - rotation @ source.center
         for step in range(26):  # Evaluate the initial pose and at most 25 updates.
             moved = source.points @ rotation.T + offset

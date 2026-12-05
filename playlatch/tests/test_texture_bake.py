@@ -425,6 +425,72 @@ class TextureTests(unittest.TestCase):
         self.assertGreater(result["texture_bake"]["baked_texels"], 0)
         self.assertIn("--format polycam --textured --texture-size 256", (room / "README.md").read_text())
 
+    def test_exposure_compensation_and_linear_blending_align_drifting_frames(self):
+        from playlatch.core.texture_bake import _linear_to_srgb_u8
+
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=136)
+        # True uniform mid-tone linear albedo = (0.35, 0.25, 0.18).
+        true_lin = np.array([0.35, 0.25, 0.18])
+        true_srgb = _linear_to_srgb_u8(true_lin)
+        # Three overlapping cameras shifted horizontally, each with a different auto-exposure gain:
+        # left camera dark (0.72x), center nominal (1.00x), right camera bright (1.38x).
+        frames = []
+        for idx, (dx, gain) in enumerate(((-0.45, 0.72), (0.0, 1.00), (0.45, 1.38))):
+            pose = np.eye(4)
+            pose[0, 3] = -dx
+            rgb = np.broadcast_to(_linear_to_srgb_u8(true_lin * gain), (160, 160, 3)).copy()
+            frames.append(ViewObservation(idx, (160, 160), K, pose, rgb, np.full((160, 160), 2.0)))
+        source = InMemoryCaptureSource(frames)
+        raw_atlas, _ = bake_atlas([part], uv, source, [0, 1, 2], texture_size=136)
+        comp_atlas, stats = bake_atlas([part], uv, source, [0, 1, 2], texture_size=136,
+                                       linear_blend=True, exposure_compensation=True)
+        raw_patch = raw_atlas[8:-8, 8:-8].astype(float)
+        comp_patch = comp_atlas[8:-8, 8:-8].astype(float)
+        # Compensated bake eliminates the left-to-right brightness gradient across the wall!
+        self.assertLess(comp_patch.std(axis=(0, 1)).max(), 1.0)
+        self.assertGreater(raw_patch.std(axis=(0, 1)).max(), 5.0)
+        self.assertLess(np.abs(comp_patch - true_srgb).mean(), 2.5)
+        g_lo, g_hi = stats["exposure_gain_range"]
+        self.assertAlmostEqual(g_hi / g_lo, 1.38 / 0.72, delta=0.12)
+
+    def test_depth_edge_guard_blocks_silhouette_color_bleed(self):
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=136)
+        # Wall at z=2.0m (blue [0, 0, 200]), with a foreground depth bar at z=1.0m (red [255, 0, 0]).
+        # Simulate 1px sensor alignment bleed where red pixels sit on the wall's z=2.0m border right
+        # next to the z=1.0m foreground jump.
+        rgb = np.zeros((160, 160, 3), np.uint8)
+        rgb[..., 2] = 200
+        depth = np.full((160, 160), 2.0)
+        depth[65:95, 65:95] = 1.0
+        rgb[64:96, 64:96] = [255, 0, 0]  # 1px red halo spilling onto z=2.0m border!
+        view = ViewObservation(0, (160, 160), K, np.eye(4), rgb, depth)
+        source = InMemoryCaptureSource([view])
+        guarded, _ = bake_atlas([part], uv, source, [0], texture_size=136, depth_edge_guard=True)
+        unguarded, _ = bake_atlas([part], uv, source, [0], texture_size=136, depth_edge_guard=False)
+        self.assertEqual(int(guarded[..., 0].max()), 0)
+        self.assertGreater(int(unguarded[..., 0].max()), 150)
+
+    def test_inpaint_unbaked_reconstructs_smooth_occluded_gradient(self):
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=136)
+        y, x = np.indices((160, 160))
+        # Smooth horizontal luminance ramp across the wall, with a central unmeasured occluder hole.
+        ramp = np.clip((x - 15.5) * 1.6 + 20, 0, 255).astype(np.uint8)
+        rgb = np.stack((ramp, ramp, ramp), axis=-1)
+        depth = np.full((160, 160), 2.0)
+        depth[68:92, 68:92] = 1.0  # Occluder hides center of wall!
+        view = ViewObservation(0, (160, 160), K, np.eye(4), rgb, depth)
+        source = InMemoryCaptureSource([view])
+        plain, _ = bake_atlas([part], uv, source, [0], texture_size=136, inpaint_unbaked=False)
+        inpainted, _ = bake_atlas([part], uv, source, [0], texture_size=136, inpaint_unbaked=True)
+        # Center of atlas (68, 68) corresponds to x=79.5 -> ramp ~= 122, whereas part.colors is [0, 0, 90].
+        plain_err = np.abs(plain[68, 68].astype(float) - np.array([122, 122, 122])).mean()
+        inp_err = np.abs(inpainted[68, 68].astype(float) - np.array([122, 122, 122])).mean()
+        self.assertGreater(plain_err, 80.0)
+        self.assertLess(inp_err, 5.0)
+
 
 RUNTIME_PROBE = '''extends SceneTree
 

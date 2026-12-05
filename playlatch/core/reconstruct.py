@@ -120,7 +120,7 @@ def _marching_cubes(field, known, filled=None):
 
 
 def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
-               complete_holes=False, smooth_iters=0, return_provenance=False):
+               complete_holes=False, complete_planes=False, smooth_iters=0, return_provenance=False):
     """Fuse metric observations into indexed triangles.
 
     The NumPy tetrahedra extractor requires only the base environment. The
@@ -151,7 +151,7 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
     active[tuple(ijk.T)] = True
     # Work only near observed surfaces. Unknown cells cannot contribute an isosurface.
     active = binary_dilation(active, structure=np.ones((3, 3, 3)), iterations=4)
-    track_space = complete_holes or return_provenance
+    track_space = complete_holes or complete_planes or return_provenance
     if track_space:
         # Include every possible three-voxel extension candidate in ray tests.
         # The legacy integration domain stays fixed for measured geometry.
@@ -190,6 +190,7 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
         raise ValueError("Insufficient overlapping depth to reconstruct a surface")
     extract = _marching_tetrahedra if method == "tetrahedra" else _marching_cubes
     filled = None
+    plane_filled_count = 0
     if track_space:
         # The legacy count also integrates saturated +1 air votes. Separate
         # actual truncation-band support before classifying confirmed air.
@@ -197,11 +198,54 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
         free_space = np.zeros_like(known)
         free_space[tuple(coords.T)] = ~near_support & (free_count >= min_observations)
         measured = known & ~free_space
+        plane_filled = np.zeros_like(known)
+        if complete_planes:
+            cand_coords, cand_vals = surface_completion.propose_plane_shadow_voxels(
+                field, known, free_space,
+            )
+            if len(cand_coords):
+                # Ray-test every proposed shadow-plane voxel against all calibrated views
+                # so open doorways, windows, and walkways are strictly preserved as free air.
+                cand_world = np.ascontiguousarray(cand_coords * voxel + origin, dtype="f4")
+                cand_free = np.zeros(len(cand_world), np.int32)
+                for view in views:
+                    depth, k, pose = view.depth_m, view.k, view.world_to_cam.astype("f4")
+                    cam = cand_world @ pose[:3, :3].T + pose[:3, 3]
+                    x, y, z = cam.T
+                    u = np.rint(x / np.maximum(z, 1e-10) * k[0, 0] + k[0, 2]).astype(int)
+                    v = np.rint(y / np.maximum(z, 1e-10) * k[1, 1] + k[1, 2]).astype(int)
+                    ids = np.flatnonzero((z > 0) & (u >= 0) & (u < depth.shape[1])
+                                         & (v >= 0) & (v < depth.shape[0]))
+                    observed = depth[v[ids], u[ids]]
+                    cand_free[ids[(observed > 0) & ((observed - z[ids]) > trunc)]] += 1
+                is_air = cand_free >= min_observations
+                if is_air.any():
+                    air_c = cand_coords[is_air]
+                    free_space[air_c[:, 0], air_c[:, 1], air_c[:, 2]] = True
+                keep = ~is_air
+                if keep.any():
+                    kept_c = cand_coords[keep]
+                    kept_v = cand_vals[keep]
+                    cand_mask = np.zeros_like(known)
+                    cand_mask[kept_c[:, 0], kept_c[:, 1], kept_c[:, 2]] = True
+                    from scipy.ndimage import binary_propagation
+                    connected = binary_propagation(binary_dilation(measured) & cand_mask, mask=cand_mask)
+                    if connected.any():
+                        val_grid = np.zeros_like(field)
+                        val_grid[kept_c[:, 0], kept_c[:, 1], kept_c[:, 2]] = kept_v
+                        field[connected] = val_grid[connected]
+                        plane_filled = connected
+                        plane_filled_count = int(plane_filled.sum())
+                        known |= plane_filled
+                        filled = plane_filled.copy()
         if complete_holes:
             # Preserve every legacy observed corner as a clamp, including
             # mixed near/far evidence. Confirmed air cannot anchor extension.
-            field, extended, filled = surface_completion.complete_tsdf(field, measured, free_space)
+            field, extended, hole_filled = surface_completion.complete_tsdf(
+                field, measured | plane_filled, free_space
+            )
             known |= extended
+            filled = hole_filled if filled is None else (filled | hole_filled)
     if return_provenance and filled is not None:
         vertices, faces, synthesized = extract(field, known, filled)
     else:
@@ -216,6 +260,7 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
         if filled is None:
             synthesized = np.zeros(len(faces), bool)
         provenance = dict(synthesized=synthesized, filled_voxels=0 if filled is None else int(filled.sum()),
+                          plane_filled_voxels=plane_filled_count,
                           free_space_voxels=int(free_space.sum()), measured_voxels=int(measured.sum()))
         return vertices, faces, provenance
     return vertices, faces

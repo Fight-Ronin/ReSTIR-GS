@@ -94,6 +94,186 @@ def complete_tsdf(field, known, free_space, *, band_voxels=3, data_weight=25.0,
     return result, known | filled, filled
 
 
+def _extract_dominant_planes(field, surface_mask, *, max_planes=6, min_plane_voxels=120,
+                             dist_tol=0.75, normal_cos=0.90):
+    """Extract dominant planar surfaces directly from a TSDF volume via oriented RANSAC."""
+    pts_ijk = np.argwhere(surface_mask)
+    if len(pts_ijk) < min_plane_voxels:
+        return []
+    # Central finite-difference TSDF gradient at surface voxels (points toward positive/air side).
+    g0, g1, g2 = np.gradient(field.astype(np.float32, copy=False))
+    grads = np.column_stack((
+        g0[pts_ijk[:, 0], pts_ijk[:, 1], pts_ijk[:, 2]],
+        g1[pts_ijk[:, 0], pts_ijk[:, 1], pts_ijk[:, 2]],
+        g2[pts_ijk[:, 0], pts_ijk[:, 1], pts_ijk[:, 2]],
+    )).astype(np.float64)
+    gnorm = np.linalg.norm(grads, axis=1)
+    ok = gnorm >= 0.08
+    if int(ok.sum()) < min_plane_voxels:
+        return []
+    pts_ijk = pts_ijk[ok]
+    grads = grads[ok]
+    gnorm = gnorm[ok]
+    normals = grads / gnorm[:, None]
+    vals = field[pts_ijk[:, 0], pts_ijk[:, 1], pts_ijk[:, 2]].astype(np.float64)
+    # Sub-voxel zero-crossing position along the local TSDF gradient.
+    zero_pts = pts_ijk.astype(np.float64) - (vals / gnorm)[:, None] * normals
+
+    rng = np.random.default_rng(0)
+    remaining = np.ones(len(pts_ijk), bool)
+    planes = []
+    for _ in range(max_planes):
+        rem_idx = np.flatnonzero(remaining)
+        if len(rem_idx) < min_plane_voxels:
+            break
+        sub_p = zero_pts[rem_idx]
+        sub_n = normals[rem_idx]
+        seed_count = min(200, len(rem_idx))
+        seeds = rng.choice(len(rem_idx), size=seed_count, replace=False)
+        best_count = 0
+        best_inliers = None
+        for s in seeds:
+            n0 = sub_n[s]
+            p0 = sub_p[s]
+            inl = ((sub_n @ n0) >= normal_cos) & (np.abs((sub_p - p0) @ n0) <= dist_tol)
+            cnt = int(inl.sum())
+            if cnt > best_count:
+                best_count = cnt
+                best_inliers = inl
+        if best_count < min_plane_voxels or best_inliers is None:
+            break
+        # SVD least-squares plane refinement on inlier zero-crossings.
+        inlier_pts = sub_p[best_inliers]
+        inlier_n = sub_n[best_inliers]
+        mean_p = inlier_pts.mean(axis=0)
+        _, _, vh = np.linalg.svd(inlier_pts - mean_p, full_matrices=False)
+        n_plane = vh[-1]
+        if float(np.mean(inlier_n @ n_plane)) < 0:
+            n_plane = -n_plane
+        d_plane = -float(n_plane @ mean_p)
+        refined = ((sub_n @ n_plane) >= normal_cos) & (np.abs(sub_p @ n_plane + d_plane) <= dist_tol)
+        if int(refined.sum()) < min_plane_voxels:
+            break
+        global_inliers = rem_idx[refined]
+        inv_trunc = float(np.median(gnorm[global_inliers]))
+        planes.append((n_plane, d_plane, inv_trunc, pts_ijk[global_inliers]))
+        remaining[global_inliers] = False
+    return planes
+
+
+def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=6, min_plane_voxels=120,
+                                max_extend_voxels=14, slab_voxels=2.5):
+    """Propose analytic TSDF values on dominant planes strictly inside unobserved shadow voxels.
+
+    Returns (coords, values) where coords is (N, 3) int32 voxel indices outside known and
+    free_space, and values is (N,) float32 normalized TSDF values. Callers with calibrated
+    views can ray-test coords for free-space before committing them to the volume.
+    """
+    field = np.asarray(field, dtype=np.float32)
+    known, free_space = np.asarray(known, bool), np.asarray(free_space, bool)
+    surface = known & ~free_space & (np.abs(field) < 0.55)
+    planes = _extract_dominant_planes(field, surface, max_planes=max_planes,
+                                      min_plane_voxels=min_plane_voxels)
+    if not planes:
+        return np.empty((0, 3), np.int32), np.empty((0,), np.float32)
+
+    shape = np.asarray(field.shape, int)
+    slab_half = max(2, int(np.ceil(slab_voxels)))
+    # Track minimum (most interior/solid) CSG signed distance across intersecting planes
+    # so concave corners (e.g. floor meeting wall) form crisp watertight seams.
+    best_val = np.full(field.shape, np.inf, np.float32)
+    proposed = np.zeros(field.shape, bool)
+    blocked = known | free_space
+
+    for n_plane, d_plane, inv_trunc, inlier_ijk in planes:
+        # Build orthonormal 2D tangent basis (u, v) on the plane.
+        ref_axis = np.array([1.0, 0.0, 0.0]) if abs(n_plane[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+        u_ax = np.cross(n_plane, ref_axis)
+        u_ax /= np.linalg.norm(u_ax)
+        v_ax = np.cross(n_plane, u_ax)
+
+        proj_u = np.rint(inlier_ijk @ u_ax).astype(int)
+        proj_v = np.rint(inlier_ijk @ v_ax).astype(int)
+        u0, u1 = int(proj_u.min()), int(proj_u.max())
+        v0, v1 = int(proj_v.min()), int(proj_v.max())
+        pad = max(1, int(max_extend_voxels))
+        w_u = (u1 - u0 + 1) + 2 * pad
+        w_v = (v1 - v0 + 1) + 2 * pad
+        occ = np.zeros((w_u, w_v), bool)
+        occ[proj_u - u0 + pad, proj_v - v0 + pad] = True
+        # Seal interior occluded cutouts (e.g. under objects) and bounded perimeter shadows.
+        near_2d = ndimage.distance_transform_edt(~occ) <= max_extend_voxels
+        closed_2d = ndimage.binary_fill_holes(ndimage.binary_dilation(occ, iterations=2))
+        ext_2d = (near_2d | closed_2d) & ~occ
+        # Keep extensions within the observed bounding span (+ small corner margin).
+        margin = min(pad, max(2, int(max_extend_voxels // 2)))
+        span_mask = np.zeros_like(occ)
+        span_mask[pad - margin:w_u - pad + margin, pad - margin:w_v - pad + margin] = True
+        ext_2d &= span_mask
+        eu, ev = np.nonzero(ext_2d)
+        if not len(eu):
+            continue
+        # Map 2D plane coordinates back to 3D voxel slab around the plane.
+        u_c = (eu + u0 - pad).astype(np.float64)
+        v_c = (ev + v0 - pad).astype(np.float64)
+        base_3d = u_c[:, None] * u_ax + v_c[:, None] * v_ax - d_plane * n_plane
+        offsets = np.arange(-slab_half, slab_half + 1, dtype=np.float64)
+        pts = np.rint(base_3d[:, None, :] + offsets[None, :, None] * n_plane).reshape(-1, 3).astype(np.int32)
+        in_bounds = (
+            (pts[:, 0] >= 1) & (pts[:, 0] < shape[0] - 1)
+            & (pts[:, 1] >= 1) & (pts[:, 1] < shape[1] - 1)
+            & (pts[:, 2] >= 1) & (pts[:, 2] < shape[2] - 1)
+        )
+        pts = pts[in_bounds]
+        if not len(pts):
+            continue
+        free_ok = ~blocked[pts[:, 0], pts[:, 1], pts[:, 2]]
+        pts = pts[free_ok]
+        if not len(pts):
+            continue
+        # Deduplicate integer voxel indices before writing analytic TSDF values.
+        lin = (pts[:, 0].astype(np.int64) * shape[1] + pts[:, 1]) * shape[2] + pts[:, 2]
+        _, uniq = np.unique(lin, return_index=True)
+        pts = pts[uniq]
+        sdf = np.clip((pts.astype(np.float64) @ n_plane + d_plane) * inv_trunc, -1.0, 1.0).astype(np.float32)
+        idx = (pts[:, 0], pts[:, 1], pts[:, 2])
+        best_val[idx] = np.minimum(best_val[idx], sdf)
+        proposed[idx] = True
+
+    if not proposed.any():
+        return np.empty((0, 3), np.int32), np.empty((0,), np.float32)
+    coords = np.argwhere(proposed).astype(np.int32)
+    values = best_val[coords[:, 0], coords[:, 1], coords[:, 2]]
+    return coords, values
+
+
+def complete_dominant_planes(field, known, free_space, *, max_planes=6, min_plane_voxels=120,
+                             max_extend_voxels=14, slab_voxels=2.5):
+    """Extend dominant planar surfaces across unobserved shadow voids without entering free space."""
+    result = np.array(field, dtype=np.float32, copy=True)
+    known, free_space = np.asarray(known, bool), np.asarray(free_space, bool)
+    result[free_space & (result <= 0)] = 1.0
+    coords, values = propose_plane_shadow_voxels(
+        result, known, free_space, max_planes=max_planes, min_plane_voxels=min_plane_voxels,
+        max_extend_voxels=max_extend_voxels, slab_voxels=slab_voxels,
+    )
+    filled = np.zeros_like(known)
+    if not len(coords):
+        return result, known.copy(), filled
+    cand = np.zeros_like(known)
+    cand[coords[:, 0], coords[:, 1], coords[:, 2]] = True
+    # Only keep shadow voxels connected to observed non-air anchors through non-air space.
+    anchors = known & ~free_space
+    connected = ndimage.binary_propagation(ndimage.binary_dilation(anchors) & cand, mask=cand)
+    if not connected.any():
+        return result, known.copy(), filled
+    val_grid = np.zeros_like(result)
+    val_grid[coords[:, 0], coords[:, 1], coords[:, 2]] = values
+    result[connected] = val_grid[connected]
+    filled = connected
+    return result, known | filled, filled
+
+
 def taubin_smooth(vertices, faces, *, iterations=6, lam=0.45, mu=-0.48, pinned=None):
     """Apply alternating uniform one-ring updates while holding pinned vertices fixed."""
     vertices = np.asarray(vertices)

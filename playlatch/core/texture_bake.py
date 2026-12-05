@@ -5,7 +5,35 @@ from time import perf_counter
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
+from .glb import srgb_to_linear
 from .visibility import depth_buffer
+
+
+def _linear_to_srgb_u8(linear):
+    linear = np.clip(linear, 0.0, 1.0)
+    srgb = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * np.power(linear, 1.0 / 2.4) - 0.055)
+    return np.rint(np.clip(srgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _depth_discontinuity_mask(depth_m):
+    """Flag 1-pixel depth jump halos in measured depth so silhouettes do not tint backgrounds."""
+    z = np.asarray(depth_m, float)
+    valid = z > 0
+    if not valid.any():
+        return np.zeros(z.shape, bool)
+    z_hi = np.where(valid, z, -np.inf)
+    z_lo = np.where(valid, z, np.inf)
+    pad_hi = np.pad(z_hi, 1, mode="constant", constant_values=-np.inf)
+    pad_lo = np.pad(z_lo, 1, mode="constant", constant_values=np.inf)
+    nb_hi = np.full(z.shape, -np.inf)
+    nb_lo = np.full(z.shape, np.inf)
+    for dy in range(3):
+        for dx in range(3):
+            sl = (slice(dy, dy + z.shape[0]), slice(dx, dx + z.shape[1]))
+            nb_hi = np.maximum(nb_hi, pad_hi[sl])
+            nb_lo = np.minimum(nb_lo, pad_lo[sl])
+    jump = np.maximum(nb_hi - z, z - nb_lo)
+    return valid & (jump > np.maximum(0.15, 0.08 * z))
 
 
 def _adjacency(faces, compatible):
@@ -192,7 +220,8 @@ def _rasterize(parts, uv_per_part, size):
     return pos, normal, face_id, part_id
 
 
-def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, *, relaxed):
+def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, *, relaxed,
+                 depth_edge=None, linear_blend=False, exposure_gain=1.0):
     pose = view.world_to_cam
     cam = pos @ pose[:3, :3].T + pose[:3, 3]
     z = cam[:, 2]
@@ -207,21 +236,113 @@ def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, 
     def visible(pixel, distance):
         x, y = pixel.T
         measured = view.depth_m[y, x]
-        return (distance <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(distance - measured) <= tolerance))
+        ok = (distance <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(distance - measured) <= tolerance))
+        if depth_edge is not None:
+            ok &= ~depth_edge[y, x]
+        return ok
 
     ids = ids[visible(np.rint(xy[ids]).astype(int), z[ids])]
+    if not len(ids):
+        return
     base = np.floor(xy[ids]).astype(int)
     frac = xy[ids] - base
     weights = cosine[ids]**2 / (z[ids]**2 + 0.05) if relaxed else cosine[ids]**6 / (z[ids]**3 + 0.01)
     # Test each bilinear tap as well as the central depth sample so a foreground
     # silhouette cannot tint a visible background texel at a subpixel boundary.
+    inv_gain = 1.0 / max(float(exposure_gain), 1e-3)
+    rgb_img = srgb_to_linear(view.rgb) * inv_gain if linear_blend else view.rgb.astype(np.float32) * inv_gain
     for offset in ((0, 0), (1, 0), (0, 1), (1, 1)):
         pixel = np.minimum(base + offset, bounds)
         x, y = pixel.T
         blend = np.where(offset, frac, 1 - frac).prod(axis=1)
         w = weights * blend * visible(pixel, z[ids])
         weight_sum[ids] += w
-        rgb_sum[ids] += w[:, None] * view.rgb[y, x]
+        rgb_sum[ids] += w[:, None] * rgb_img[y, x]
+
+
+def _solve_view_exposures(views_data, pos, normal, two_sided, *, max_samples=4096, reg=0.05):
+    """Solve regularized global log-exposure gains across views from co-visible texels."""
+    n_views = len(views_data)
+    if n_views <= 1 or len(pos) == 0:
+        return np.ones(n_views, dtype=np.float64)
+    step = max(1, len(pos) // max_samples)
+    s_pos, s_norm, s_two = pos[::step], normal[::step], two_sided[::step]
+    m = len(s_pos)
+    log_lum = np.full((n_views, m), np.nan, dtype=np.float64)
+    for v_idx, (view, depth, eye, depth_edge) in enumerate(views_data):
+        pose = view.world_to_cam
+        cam = s_pos @ pose[:3, :3].T + pose[:3, 3]
+        z = cam[:, 2]
+        xy = cam[:, :2] / np.maximum(z[:, None], 0.05) * view.k.diagonal()[:2] + view.k[:2, 2]
+        direction = eye - s_pos
+        cosine = np.sum(direction * s_norm, axis=1) / np.maximum(np.linalg.norm(direction, axis=1), 1e-20)
+        cosine = np.where(s_two, abs(cosine), cosine)
+        bounds = np.array(view.size) - 1
+        ids = np.flatnonzero((z > 0.05) & (cosine > 0.25) & ((xy >= 0) & (xy <= bounds)).all(axis=1))
+        if not len(ids):
+            continue
+        pix = np.rint(xy[ids]).astype(int)
+        x, y = pix.T
+        measured = view.depth_m[y, x]
+        ok = (z[ids] <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(z[ids] - measured) <= 0.08))
+        if depth_edge is not None:
+            ok &= ~depth_edge[y, x]
+        ids = ids[ok]
+        if not len(ids):
+            continue
+        px, py = x[ok], y[ok]
+        lin = srgb_to_linear(view.rgb[py, px])
+        # Rec. 709 luminance; ignore clipped highlights (>0.92) and crushed darks (<0.03).
+        lum = 0.2126 * lin[:, 0] + 0.7152 * lin[:, 1] + 0.0722 * lin[:, 2]
+        mid = (lum >= 0.03) & (lum <= 0.92)
+        if mid.any():
+            log_lum[v_idx, ids[mid]] = np.log(lum[mid])
+
+    # Assemble normal equations: minimize sum_p sum_{v in V_p} (e_v - mean_u(e_u) - (y_{p,v} - mean_u(y_{p,u})))^2 + reg * ||e||^2
+    A = np.eye(n_views, dtype=np.float64) * reg
+    b = np.zeros(n_views, dtype=np.float64)
+    obs_counts = np.isfinite(log_lum).sum(axis=0)
+    shared = np.flatnonzero(obs_counts >= 2)
+    if not len(shared):
+        return np.ones(n_views, dtype=np.float64)
+    for p in shared:
+        vs = np.flatnonzero(np.isfinite(log_lum[:, p]))
+        k = len(vs)
+        ys = log_lum[vs, p]
+        y_centered = ys - ys.mean()
+        # Centering projector P = I_k - (1/k) 1 1^T satisfies P^T P = P.
+        A[np.ix_(vs, vs)] += np.eye(k) - 1.0 / k
+        b[vs] += y_centered
+    e = np.linalg.solve(A, b)
+    e -= float(e.mean())
+    return np.clip(np.exp(e), 0.65, 1.55)
+
+
+def _inpaint_unbaked_atlas(atlas, valid_mask, baked_mask, *, iterations=40):
+    """Smoothly diffuse baked texels across unbaked interior regions inside valid charts."""
+    missing = valid_mask & ~baked_mask
+    if not missing.any() or not baked_mask.any():
+        return atlas
+    # Initialize missing texels from nearest baked texel, then run anchored Jacobi relaxation.
+    nearest = distance_transform_edt(~baked_mask, return_distances=False, return_indices=True)
+    work = atlas.astype(np.float32, copy=True)
+    work[missing] = atlas[tuple(nearest)][missing]
+    m_y, m_x = np.nonzero(missing)
+    h, w = atlas.shape[:2]
+    y0, y1 = np.maximum(m_y - 1, 0), np.minimum(m_y + 1, h - 1)
+    x0, x1 = np.maximum(m_x - 1, 0), np.minimum(m_x + 1, w - 1)
+    v_up = valid_mask[y0, m_x].astype(np.float32)[:, None]
+    v_dn = valid_mask[y1, m_x].astype(np.float32)[:, None]
+    v_lt = valid_mask[m_y, x0].astype(np.float32)[:, None]
+    v_rt = valid_mask[m_y, x1].astype(np.float32)[:, None]
+    denom = np.maximum(v_up + v_dn + v_lt + v_rt, 1.0)
+    for _ in range(iterations):
+        avg = (v_up * work[y0, m_x] + v_dn * work[y1, m_x]
+               + v_lt * work[m_y, x0] + v_rt * work[m_y, x1]) / denom
+        work[m_y, m_x] = avg
+    out = atlas.copy()
+    out[missing] = np.rint(np.clip(work[missing], 0.0, 255.0)).astype(np.uint8)
+    return out
 
 
 def _uv_stats(parts, uv_per_part, size):
@@ -241,7 +362,8 @@ def _uv_stats(parts, uv_per_part, size):
 
 
 def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=96, gutter_px=4,
-               packing=None):
+               packing=None, linear_blend=False, exposure_compensation=False, depth_edge_guard=True,
+               inpaint_unbaked=False):
     """Bake fit observations at texel centers.
 
     The UVs already include the packing gutter. Dilation fills all unoccupied pixels
@@ -268,34 +390,55 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     selected = np.linspace(0, len(stamps) - 1, min(max_views, len(stamps)), dtype=int)
     observation = getattr(source, "texture_observation", source.observation)
 
+    views_data = []
+    for index in selected:
+        view = observation(stamps[index])
+        rotation = view.world_to_cam[:3, :3]
+        eye = -rotation.T @ view.world_to_cam[:3, 3]
+        depth, _ = depth_buffer(vertices, faces, rotation, eye, view.k, view.size, 0.05)
+        edge = _depth_discontinuity_mask(view.depth_m) if depth_edge_guard else None
+        views_data.append((view, depth, eye, edge))
+
+    use_linear = bool(linear_blend or exposure_compensation)
+    gains = (_solve_view_exposures(views_data, pos, normal, two_sided)
+             if exposure_compensation else np.ones(len(views_data), dtype=np.float64))
+
     def sample_views(points, normals, sides, *, relaxed):
         rgb_sum = np.zeros_like(points)
         weight_sum = np.zeros(len(points), np.float32)
-        for index in selected:
-            view = observation(stamps[index])
-            rotation = view.world_to_cam[:3, :3]
-            eye = -rotation.T @ view.world_to_cam[:3, 3]
-            depth, _ = depth_buffer(vertices, faces, rotation, eye, view.k, view.size, 0.05)
+        for v_idx, (view, depth, eye, edge) in enumerate(views_data):
             for start_id in range(0, len(points), 131072):
                 s = slice(start_id, start_id + 131072)
                 _sample_view(view, depth, eye, points[s], normals[s], sides[s], rgb_sum[s], weight_sum[s],
-                             relaxed=relaxed)
+                             relaxed=relaxed, depth_edge=edge, linear_blend=use_linear,
+                             exposure_gain=gains[v_idx])
         baked = weight_sum > 0
-        return baked, np.rint(rgb_sum[baked] / weight_sum[baked, None]).clip(0, 255).astype(np.uint8)
+        avg = rgb_sum[baked] / weight_sum[baked, None]
+        if use_linear:
+            return baked, _linear_to_srgb_u8(avg)
+        return baked, np.rint(avg).clip(0, 255).astype(np.uint8)
 
     primary, samples = sample_views(pos, normal, two_sided, relaxed=False)
     color[primary] = samples
     missing = np.flatnonzero(~primary)
     relaxed_count = 0
+    baked_flat = primary.copy()
     if len(missing):
         recovered, samples = sample_views(pos[missing], normal[missing], two_sided[missing], relaxed=True)
         color[missing[recovered]] = samples
+        baked_flat[missing[recovered]] = True
         relaxed_count = int(recovered.sum())
     atlas = np.empty((texture_size, texture_size, 3), np.uint8)
     atlas[valid] = color
+    if inpaint_unbaked and not baked_flat.all():
+        baked_grid = np.zeros((texture_size, texture_size), bool)
+        baked_grid[valid] = baked_flat
+        atlas = _inpaint_unbaked_atlas(atlas, valid, baked_grid)
     nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
     atlas = atlas[tuple(nearest)]
     stats.update(texture_size=texture_size, valid_texels=len(pos), baked_texels=int(primary.sum()) + relaxed_count,
                  relaxed_baked_texels=relaxed_count, fallback_texels=len(missing) - relaxed_count,
                  views_used=len(selected), bake_s=perf_counter() - start)
+    if exposure_compensation:
+        stats["exposure_gain_range"] = [round(float(gains.min()), 4), round(float(gains.max()), 4)]
     return atlas, stats

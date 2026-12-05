@@ -206,6 +206,73 @@ class CompletionTests(unittest.TestCase):
         np.testing.assert_array_equal(colors[8], [150]*3)
         self.assertEqual(stats, dict(reprojected_faces=0, diffused_faces=6, fallback_faces=1))
 
+    def test_dominant_plane_seals_large_shadow_hole_and_preserves_open_doorway(self):
+        # Wall at z=1.613 with BOTH a large 0.40m unobserved shadow void (too wide for
+        # band_voxels=3 alone) AND an open doorway seeing measured background at z=2.3m.
+        size = (81, 65)
+        k = np.array([[80., 0, 40], [0, 80., 32], [0, 0, 1]])
+        y, x = np.indices(size[::-1])
+        dx, dy = (x - 40) / 80, (y - 32) / 80
+        rgb = np.full((65, 81, 3), 180, dtype=np.uint8)
+        views = []
+        for i, eye in enumerate((0., -0.09, 0.09)):
+            depth = np.full((65, 81), 1.613, dtype=float)
+            wx, wy = eye + dx * depth, dy * depth
+            depth[(abs(wx + 0.34) < 0.11) & (abs(wy) < 0.24)] = 2.3   # Open doorway on left
+            depth[(wx - 0.16)**2 + wy**2 < 0.20**2] = 0.0            # Large 0.40m shadow void on right
+            pose = np.eye(4)
+            pose[0, 3] = -eye
+            views.append(ViewObservation(i, size, k, pose, rgb, depth))
+
+        base, bf = fuse_depth(views)
+        v_h, f_h, _ = fuse_depth(views, complete_holes=True, return_provenance=True)
+        # band_voxels=3 (~0.12m) alone cannot seal the center of a 0.40m shadow void.
+        d_h, _ = render(v_h, f_h, views[0])
+        self.assertTrue(np.isinf(d_h[32, 48]))
+
+        v_p, f_p, p = fuse_depth(views, complete_holes=True, complete_planes=True, return_provenance=True)
+        self.assertGreater(p["plane_filled_voxels"], 0)
+        self.assertEqual(triangles(v_p, f_p[~p["synthesized"]]), triangles(base, bf))
+        d_p, owner_p = render(v_p, f_p, views[0])
+        # Large shadow void is now sealed watertight at z ~= 1.613!
+        hole_center = d_p[28:36, 44:52]
+        self.assertTrue(np.isfinite(hole_center).all())
+        np.testing.assert_allclose(hole_center, 1.613, atol=0.025)
+        # Open doorway remains 100% open to the z=2.3m background!
+        door = d_p[25:40, 21:26]
+        self.assertTrue(np.isfinite(door).all())
+        np.testing.assert_allclose(door, 2.3, atol=0.025)
+        false_hits = (views[0].depth_m == 2.3) & (d_p < 2.2)
+        self.assertFalse(p["synthesized"][owner_p[false_hits]].any())
+
+    def test_dominant_plane_corner_csg_seals_concave_corner(self):
+        from playlatch.core.surface_completion import complete_dominant_planes
+
+        shape = (24, 24, 24)
+        ii, jj, kk = np.indices(shape)
+        # Floor plane at k=6 (air at k>6) + Wall plane at i=6 (air at i>6) -> CSG union is min(k-6, i-6).
+        s_floor = (kk - 6.0) / 3.0
+        s_wall = (ii - 6.0) / 3.0
+        truth = np.clip(np.minimum(s_floor, s_wall), -1.0, 1.0).astype(np.float32)
+        known = np.zeros(shape, bool)
+        known[3:21, 3:21, 3:10] = True   # Observed floor slab
+        known[3:10, 3:21, 3:21] = True   # Observed wall slab
+        # Carve out a large 7x7 unobserved shadow block right at the corner (i=3..10, j=8..15, k=3..10)
+        known[3:10, 8:15, 3:10] = False
+        free = np.zeros(shape, bool)
+        free[11:20, 4:20, 11:20] = True  # Confirmed open air in the room interior
+        field = np.ones(shape, np.float32)
+        field[known] = truth[known]
+
+        out, supported, filled = complete_dominant_planes(field, known, free, min_plane_voxels=80)
+        np.testing.assert_array_equal(out[known], field[known])
+        self.assertTrue((out[free] > 0).all())
+        self.assertFalse((filled & (known | free)).any())
+        self.assertTrue(filled[6, 11, 6])
+        np.testing.assert_allclose(out[6, 11, 6], 0.0, atol=0.15)
+        self.assertLess(out[4, 11, 4], -0.3)
+        self.assertGreater(out[8, 11, 8], 0.3)
+
 
 class RealRoomTests(unittest.TestCase):
     def test_frozen_slices(self):
