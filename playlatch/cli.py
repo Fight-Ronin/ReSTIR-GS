@@ -34,10 +34,11 @@ def freeze(args):
 def ingest_video_cmd(args):
     from playlatch.adapters.video_ingest import ingest_video
 
+    extra = dict(level_from_depth=True) if args.level_from_depth else {}
     result = ingest_video(args.input_path, args.output_dir, max_frames=args.max_frames,
                           max_edge=args.max_edge, matcher=args.matcher, scale_meters=args.scale_meters,
                           room_height_m=args.room_height_m, depth_dir=args.depth_dir, keep_sfm=args.keep_sfm,
-                          depth_backend=args.depth_backend, mono_model=args.mono_model)
+                          depth_backend=args.depth_backend, mono_model=args.mono_model, **extra)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
@@ -287,7 +288,7 @@ def _open_capture_source(adapter, raw_dir, *, filter_confidence=True):
 def assetize_room_cmd(args):
     from playlatch.frontends.assetize import assetize_room
     from playlatch.frontends.candidate_providers import (
-        CommandCandidateProvider, HttpImageTo3DProvider, LocalLibraryProvider,
+        CommandCandidateProvider, HttpImageTo3DProvider, LocalLibraryProvider, build_cloud_provider,
     )
 
     providers = [LocalLibraryProvider(path) for path in args.library_dir]
@@ -295,10 +296,15 @@ def assetize_room_cmd(args):
     if args.http_provider:
         key = os.environ.get(args.api_key_env) if args.api_key_env else None
         providers.append(HttpImageTo3DProvider(args.http_provider, api_key=key))
+    if args.cloud_provider:
+        providers.append(build_cloud_provider(
+            args.cloud_provider, api_key_env=args.api_key_env, model=args.cloud_model,
+        ))
     selection = json.loads(args.selection.read_text())
     if hasattr(args.adapter, "normalize_legacy_selection"):
         selection = args.adapter.normalize_legacy_selection(selection)
     stack, source = _open_capture_source(args.adapter, args.raw_dir, filter_confidence=False)
+    extra_kwargs = dict(heal_shadows=True) if args.heal_shadows else {}
     with stack:
         result = assetize_room(
             args.room_dir, selection, source, v1_glb=args.v1_glb, output_glb=args.output_glb,
@@ -306,7 +312,7 @@ def assetize_room_cmd(args):
             target_fs_max=args.target_fs_max, heal_floor=not args.no_heal_floor, rebake_uv=args.rebake_uv,
             rebake_size=args.rebake_size, cutout_dir=args.cutout_dir, work_dir=args.work_dir,
             publish=args.publish, allow_blocked=args.allow_blocked,
-            template=args.adapter.TEMPLATE, room_prefix=args.adapter.ROOM_PREFIX,
+            template=args.adapter.TEMPLATE, room_prefix=args.adapter.ROOM_PREFIX, **extra_kwargs,
         )
     data = json.dumps(result, indent=2, allow_nan=False)
     if args.report:
@@ -398,6 +404,8 @@ def main(argv=None):
     ingest.add_argument("--depth-backend", choices=("auto", "mono-sfm", "stereo"), default="auto",
                         help="Use local monocular depth when available, or select a backend explicitly")
     ingest.add_argument("--mono-model", type=Path, help="Path to a Depth Anything V2 Small ONNX model")
+    ingest.add_argument("--level-from-depth", action="store_true",
+                        help="Refine world vertical (+Z) from dense depth surface normals to remove downward handheld camera pitch")
     ingest.add_argument("--keep-sfm", action="store_true", help="Retain the COLMAP database, models and images")
     ingest.set_defaults(run=ingest_video_cmd)
 
@@ -503,12 +511,18 @@ def main(argv=None):
     assetize.add_argument("--library-dir", action="append", type=Path, default=[], metavar="DIR")
     assetize.add_argument("--command-provider", action="append", default=[], metavar="CMD")
     assetize.add_argument("--http-provider", metavar="URL")
-    assetize.add_argument("--api-key-env", metavar="VAR", help="Environment variable holding the HTTP bearer token")
+    assetize.add_argument("--cloud-provider", choices=("fal", "tripo", "meshy"),
+                          help="Native async cloud Image-to-3D backend (reads FAL_KEY / TRIPO_API_KEY / MESHY_API_KEY)")
+    assetize.add_argument("--cloud-model", metavar="MODEL",
+                          help="Optional model override for --cloud-provider (e.g. fal-ai/hunyuan3d/v2, v3.1-20260211, meshy-5)")
+    assetize.add_argument("--api-key-env", metavar="VAR", help="Override environment variable holding the API key")
     assetize.add_argument("--cutout-dir", type=Path)
     assetize.add_argument("--work-dir", type=Path, help="Directory for metric briefs, round GLBs and diagnostics")
     assetize.add_argument("--max-rounds", type=int, default=3)
     assetize.add_argument("--target-fs-max", type=float, default=0.10)
     assetize.add_argument("--no-heal-floor", action="store_true")
+    assetize.add_argument("--heal-shadows", action="store_true",
+                          help="Lift baked dark contact shadows under upgraded floor-standing footprints in RoomShell's atlas")
     assetize.add_argument("--rebake-uv", choices=("auto", "always", "never"), default="auto")
     assetize.add_argument("--rebake-size", type=int, default=1024)
     assetize.add_argument("--publish", action="store_true", help="Publish through the installed room's revision gate")

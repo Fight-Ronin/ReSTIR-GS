@@ -67,9 +67,9 @@ def _feedback(path, r, name, brief, candidate, target):
 
 def assetize_room(
     room_dir, selection, source, *, v1_glb=None, output_glb=None, part_names=None, providers=(),
-    max_rounds=3, target_fs_max=0.10, heal_floor=True, rebake_uv="auto", rebake_size=1024,
-    rebake_max_views=64, cutout_dir=None, work_dir=None, publish=False, allow_blocked=False,
-    template=None, room_prefix=None, source_revise=None,
+    max_rounds=3, target_fs_max=0.10, heal_floor=True, heal_shadows=False, rebake_uv="auto",
+    rebake_size=1024, rebake_max_views=64, cutout_dir=None, work_dir=None, publish=False,
+    allow_blocked=False, template=None, room_prefix=None, source_revise=None,
 ) -> dict:
     """Return the final GLB, verifier scores and per-round paths for each selected part."""
     started = perf_counter()
@@ -97,7 +97,13 @@ def assetize_room(
         if Path(name).name != name or name in ("", ".", ".."):
             raise ValueError(f"Invalid part name for provider output: {name!r}")
         if cutout_dir is not None:
-            paths = (Path(cutout_dir) / f"{name}{suffix}" for suffix in ("_cutout.png", ".png"))
+            cdir = Path(cutout_dir)
+            paths = (
+                cdir / f"{name}_cutout.png",
+                cdir / f"{name}.png",
+                cdir / name / f"{name}_cutout.png",
+                cdir / name / f"{name}.png",
+            )
             cutouts[name] = next((p.resolve() for p in paths if p.is_file()), None)
 
     active = list(briefs)
@@ -115,10 +121,11 @@ def assetize_room(
                 providers, name, briefs[name], cutout_png=cutouts.get(name),
                 output_dir=step / "candidates" / name, feedback_json=feedback.get(name), round_idx=r,
             ))
-        result = room_upgrade.upgrade_room(
-            v1, selection, source, step / "v2.glb", part_names=active, heal_floor=heal_floor,
-            extra_candidates=candidates or None, diagnose_dir=step / "diagnose",
-        )
+        upgrade_kwargs = dict(part_names=active, heal_floor=heal_floor,
+                              extra_candidates=candidates or None, diagnose_dir=step / "diagnose")
+        if heal_shadows:
+            upgrade_kwargs["heal_shadows"] = True
+        result = room_upgrade.upgrade_room(v1, selection, source, step / "v2.glb", **upgrade_kwargs)
         next_feedback = {}
         for part in result["parts"]:
             name = part["name"]
@@ -153,8 +160,10 @@ def assetize_room(
         assembled = Path(final["v2_glb"])
     else:
         winners = {name: [path] for name, (_, path) in best.items()}
-        final = room_upgrade.upgrade_room(v1, selection, source, assembled, part_names=list(briefs),
-                                          heal_floor=heal_floor, extra_candidates=winners or None)
+        final_kwargs = dict(part_names=list(briefs), heal_floor=heal_floor, extra_candidates=winners or None)
+        if heal_shadows:
+            final_kwargs["heal_shadows"] = True
+        final = room_upgrade.upgrade_room(v1, selection, source, assembled, **final_kwargs)
     upgraded = final["upgraded_parts"]
     rebaked = []
     if rebake_uv != "never":

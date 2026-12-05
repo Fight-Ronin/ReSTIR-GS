@@ -243,6 +243,46 @@ class VideoIngestTests(unittest.TestCase):
         fused = ingest._fuse(np.float32([[0, 1, 1, 1], [2, 1.08, 2, 1.06], [0, 3, 0, 1.02]]))
         np.testing.assert_allclose(fused, [2, 1.04, 0, 1.02])
 
+    def test_level_poses_from_depth_removes_camera_pitch_tilt(self):
+        from scipy.spatial.transform import Rotation
+
+        # Render exact depth maps of a flat horizontal floor z=0 viewed from cameras pitched 15 deg
+        # downward, then rotate the whole world by 15 deg so camera-up is aligned with +Z (leaving
+        # the real floor tilted by 15 deg). level_poses_from_depth must rotate the floor back to <0.5 deg!
+        cap = self.tmp / "level_cap"
+        (cap / "depth").mkdir(parents=True)
+        w, h = 96, 72
+        k = np.array([[90.0, 0.0, w / 2.0], [0.0, 90.0, h / 2.0], [0.0, 0.0, 1.0]])
+        tilt = Rotation.from_euler("x", 15.0, degrees=True).as_matrix()
+        u, v = np.meshgrid(np.arange(w, dtype=float), np.arange(h, dtype=float))
+        rays_c = np.stack(((u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1], np.ones_like(u)), axis=-1)
+        # Camera in true world: looking forward (+Y_world) and pitched down 15 deg
+        # In OpenCV: +Z_cam = forward/down, +X_cam = right, +Y_cam = down/back
+        r_true = Rotation.from_euler("x", -(90.0 + 15.0), degrees=True).as_matrix()
+        views = []
+        for i in range(4):
+            c_true = np.array([0.2 * i, -2.0, 1.4])
+            rays_w = rays_c @ r_true.T
+            # Intersect rays with true horizontal floor z = 0
+            t = np.where(rays_w[..., 2] < -0.05, -c_true[2] / np.minimum(rays_w[..., 2], -1e-6), 0.0)
+            z_cam = np.where((t > 0.3) & (t < 8.0), t, 0.0)
+            mm = np.rint(z_cam * 1000.0).clip(0, 65535).astype(np.uint16)
+            kf = ingest.Keyframe(f"f{i}.jpg", f"f{i}", float(i), (w, h))
+            cv2.imwrite(str(cap / "depth" / f"f{i}.png"), mm)
+            pose = np.eye(4)
+            pose[:3, :3] = tilt @ r_true
+            pose[:3, 3] = tilt @ c_true
+            views.append(ingest.CameraView(kf, (w, h), k, pose, np.arange(1)))
+        corr = ingest.level_poses_from_depth(views, cap)
+        self.assertGreater(corr, 12.0)
+        # Check that true floor normal (tilt @ [0,0,1]) was rotated right onto [0,0,1]!
+        # Reconstruct floor points from view 0 after leveling and verify std(z) < 0.02m!
+        mm0 = cv2.imread(str(cap / "depth" / "f0.png"), cv2.IMREAD_UNCHANGED).astype(float) * 0.001
+        ok = mm0 > 0
+        pts_c = rays_c[ok] * mm0[ok, None]
+        pts_w = pts_c @ views[0].pose[:3, :3].T + views[0].pose[:3, 3]
+        self.assertLess(float(np.std(pts_w[:, 2])), 0.02)
+
     def test_align_mono_inv_depth_robust_to_outliers(self):
         rng = np.random.default_rng(509)
         pred = rng.uniform(.1, 8., (20, 30))

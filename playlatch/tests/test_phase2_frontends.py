@@ -313,6 +313,170 @@ class Phase2FrontendTests(unittest.TestCase):
         auto_fn.assert_called_once()
         self.assertTrue(sel.is_file())
 
+    def test_cloud_providers_fal_tripo_meshy_async_lifecycle(self):
+        from playlatch.frontends.candidate_providers import (
+            FalImageTo3DProvider,
+            MeshyImageTo3DProvider,
+            TripoImageTo3DProvider,
+            build_cloud_provider,
+            collect_candidates,
+        )
+
+        brief = self.work / "brief.json"
+        brief.write_text('{"name": "Armchair"}')
+        cutout = self.work / "Armchair_cutout.png"
+        Image.new("RGBA", (24, 24), (180, 120, 80, 255)).save(cutout)
+        fake_glb = b"glTF" + b"\x02\x00\x00\x00" + b"\x00" * 32
+
+        class _Resp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        # 1. Fal.ai (TRELLIS + Hunyuan3D-2): submit -> poll IN_QUEUE/COMPLETED -> fetch response -> download GLB
+        fal_calls = []
+        fal_poll_n = {"n": 0}
+
+        def fake_fal(req, timeout=None):
+            url = req.full_url
+            auth = req.get_header("Authorization")
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            fal_calls.append((req.get_method(), url, auth, body))
+            if url.startswith("https://queue.fal.run/fal-ai/") and "/requests/" not in url:
+                return _Resp(json.dumps({
+                    "request_id": "req-42",
+                    "status_url": "https://queue.fal.run/fal-ai/trellis/requests/req-42/status",
+                    "response_url": "https://queue.fal.run/fal-ai/trellis/requests/req-42",
+                }).encode())
+            if url.endswith("/status"):
+                fal_poll_n["n"] += 1
+                st = "IN_QUEUE" if fal_poll_n["n"] == 1 else "COMPLETED"
+                return _Resp(json.dumps({"status": st}).encode())
+            if url.endswith("/requests/req-42"):
+                return _Resp(json.dumps({"model_mesh": {"url": "https://cdn.fal.media/out.glb"}}).encode())
+            if url == "https://cdn.fal.media/out.glb":
+                return _Resp(fake_glb)
+            raise AssertionError(f"Unexpected Fal URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_fal):
+            p_trellis = FalImageTo3DProvider(api_key="fal-secret", model_id="fal-ai/trellis", sleep_fn=lambda _: None)
+            out_fal = collect_candidates([p_trellis], "Armchair", brief, cutout_png=cutout,
+                                         output_dir=self.work / "fal_out", round_idx=2)
+        self.assertEqual(len(out_fal["Armchair"]), 1)
+        self.assertEqual(out_fal["Armchair"][0].read_bytes(), fake_glb)
+        self.assertEqual(fal_calls[0][2], "Key fal-secret")
+        self.assertIn("image_url", fal_calls[0][3])
+        self.assertTrue(fal_calls[0][3]["image_url"].startswith("data:image/png;base64,"))
+        self.assertEqual(fal_calls[0][3]["seed"], 1002)
+
+        # Hunyuan3D on Fal must automatically send input_image_url
+        fal_calls.clear()
+        fal_poll_n["n"] = 1
+        with patch("urllib.request.urlopen", side_effect=fake_fal):
+            p_hy = build_cloud_provider("fal", api_key="fal-secret", model="fal-ai/hunyuan3d/v2", sleep_fn=lambda _: None)
+            p_hy.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "fal_hy")
+        self.assertIn("input_image_url", fal_calls[0][3])
+
+        # 2. Tripo3D v3: multipart /v3/files -> /v3/generation/image-to-model -> poll /v3/tasks/{id} -> download GLB
+        tripo_calls = []
+        tripo_poll_n = {"n": 0}
+
+        def fake_tripo(req, timeout=None):
+            url = req.full_url
+            tripo_calls.append((req.get_method(), url, req.get_header("Authorization"), req.data))
+            if url.endswith("/v3/files"):
+                return _Resp(json.dumps({"code": 0, "data": {"file_token": "tok-abc"}}).encode())
+            if url.endswith("/v3/generation/image-to-model"):
+                return _Resp(json.dumps({"code": 0, "data": {"task_id": "task-99"}}).encode())
+            if url.endswith("/v3/tasks/task-99"):
+                tripo_poll_n["n"] += 1
+                st = "running" if tripo_poll_n["n"] == 1 else "success"
+                return _Resp(json.dumps({"code": 0, "data": {
+                    "status": st, "output": {"model_url": "https://cdn.tripo3d.ai/armchair.glb"}
+                }}).encode())
+            if url == "https://cdn.tripo3d.ai/armchair.glb":
+                return _Resp(fake_glb)
+            raise AssertionError(f"Unexpected Tripo URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_tripo):
+            p_tripo = TripoImageTo3DProvider(api_key="tripo-secret", sleep_fn=lambda _: None)
+            out_tripo = p_tripo.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "tripo_out")
+        self.assertEqual(out_tripo[0].read_bytes(), fake_glb)
+        self.assertEqual(tripo_calls[0][2], "Bearer tripo-secret")
+        self.assertIn(b"Armchair_cutout.png", tripo_calls[0][3])
+        submit_body = json.loads(tripo_calls[1][3].decode("utf-8"))
+        self.assertEqual(submit_body["input"], "tok-abc")
+        self.assertTrue(submit_body["pbr"])
+
+        # 3. Meshy v1: POST /openapi/v1/image-to-3d -> poll SUCCEEDED -> download GLB
+        meshy_calls = []
+        meshy_poll_n = {"n": 0}
+
+        def fake_meshy(req, timeout=None):
+            url = req.full_url
+            meshy_calls.append((req.get_method(), url, req.get_header("Authorization")))
+            if url == "https://api.meshy.ai/openapi/v1/image-to-3d":
+                return _Resp(json.dumps({"result": "meshy-77"}).encode())
+            if url == "https://api.meshy.ai/openapi/v1/image-to-3d/meshy-77":
+                meshy_poll_n["n"] += 1
+                st = "IN_PROGRESS" if meshy_poll_n["n"] == 1 else "SUCCEEDED"
+                return _Resp(json.dumps({
+                    "id": "meshy-77", "status": st,
+                    "output": {"model_urls": {"glb": "https://assets.meshy.ai/armchair.glb"}},
+                }).encode())
+            if url == "https://assets.meshy.ai/armchair.glb":
+                return _Resp(fake_glb)
+            raise AssertionError(f"Unexpected Meshy URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_meshy):
+            p_meshy = build_cloud_provider("meshy", api_key="meshy-secret", sleep_fn=lambda _: None)
+            out_meshy = p_meshy.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "meshy_out")
+        self.assertEqual(out_meshy[0].read_bytes(), fake_glb)
+        self.assertEqual(meshy_calls[0][2], "Bearer meshy-secret")
+
+        # Missing API key raises a clear RuntimeError
+        with patch.dict("os.environ", {}, clear=True):
+            p_missing = build_cloud_provider("tripo")
+            with self.assertRaisesRegex(RuntimeError, "TRIPO_API_KEY"):
+                p_missing.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "no_key")
+
+    def test_cli_assetize_room_wires_cloud_provider_and_heal_shadows(self):
+        room = self.work / "room"
+        room.mkdir()
+        raw = self.work / "raw"
+        raw.mkdir()
+        (raw / "transforms.json").write_text("{}")
+        sel = self.work / "sel.json"
+        sel.write_text('{"capture": "c", "parts": [], "patches": []}')
+        fake_report = {"upgraded_parts": ["Armchair"], "published": False}
+        with (
+            patch.dict("os.environ", {"FAL_KEY": "test-fal-key"}),
+            patch("playlatch.cli._open_capture_source") as open_src,
+            patch("playlatch.frontends.assetize.assetize_room", return_value=fake_report) as asset_fn,
+            redirect_stdout(StringIO()),
+        ):
+            open_src.return_value = (MagicMock(), MagicMock())
+            rc = cli.main([
+                "assetize-room", str(room), str(sel), str(raw),
+                "--cloud-provider", "fal", "--cloud-model", "fal-ai/hunyuan3d/v2",
+                "--heal-shadows", "--format", "polycam",
+            ])
+        self.assertEqual(rc, 0)
+        kwargs = asset_fn.call_args.kwargs
+        self.assertTrue(kwargs.get("heal_shadows"))
+        self.assertEqual(len(kwargs["providers"]), 1)
+        self.assertEqual(kwargs["providers"][0].name, "fal_img23d")
+        self.assertEqual(kwargs["providers"][0].model_id, "fal-ai/hunyuan3d/v2")
+        self.assertEqual(kwargs["providers"][0].api_key, "test-fal-key")
+
 
 if __name__ == "__main__":
     unittest.main()

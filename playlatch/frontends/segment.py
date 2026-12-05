@@ -539,8 +539,13 @@ def auto_select_from_arrays(
         voted_seed_mask = seed_mask
     else:
         voted_seed_mask = _largest_component_containing(voted_seed_mask, point_xy)
+    # When the coarse v1 TSDF mesh misses thin features (e.g. chair backs/legs on mono-depth
+    # video scans), keep the crisp seed 2D mask for the selection polygon so export-room and
+    # Verifier 2.0 preserve the object's true silhouette.
+    overlap_with_seed = int((voted_seed_mask & seed_mask).sum())
+    outline_mask = seed_mask if overlap_with_seed < 0.55 * max(1, int(seed_mask.sum())) else voted_seed_mask
 
-    outline = _mask_to_polygon(voted_seed_mask)
+    outline = _mask_to_polygon(outline_mask)
     part_entry = dict(
         name=name,
         fit_stamp=fit_stamp,

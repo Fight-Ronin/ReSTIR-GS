@@ -1,15 +1,17 @@
-"""Pluggable external 3D candidate providers (asset library, CLI/Blender scripts, HTTP Image-to-3D).
+"""Pluggable external 3D candidate providers (asset library, CLI/Blender scripts, HTTP & Cloud Image-to-3D).
 
 Every provider consumes a PlayLatch PartBrief JSON (+ optional best-view RGBA cutout PNG)
 and emits standard glTF 2.0 `.glb` paths ready for `upgrade-room --candidate PART=PATH.glb`.
 """
-from collections.abc import Sequence
+import base64
+from collections.abc import Callable, Sequence
 import inspect
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
+import time
 from typing import Protocol
 import urllib.request
 import uuid
@@ -150,6 +152,331 @@ class HttpImageTo3DProvider:
             out_glb.write_bytes(glb_bytes)
             return [out_glb]
         raise RuntimeError(f"Unexpected response from Image-to-3D endpoint ({ctype}, {len(payload)} bytes)")
+
+
+def _png_data_uri(cutout_png: Path) -> str:
+    b64 = base64.b64encode(Path(cutout_png).read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def _json_request(url: str, *, headers: dict[str, str], payload: dict | None = None,
+                  method: str | None = None, timeout_s: float = 60.0) -> dict:
+    req_headers = dict(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method or ("POST" if data is not None else "GET"))
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8"))
+
+
+def _download_glb(url: str, out_glb: Path, *, headers: dict[str, str] | None = None,
+                  timeout_s: float = 180.0) -> Path:
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        glb_bytes = resp.read()
+    if glb_bytes[:4] != b"glTF":
+        raise RuntimeError(f"Downloaded asset from {url} is not a valid binary glTF (.glb)")
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    out_glb.write_bytes(glb_bytes)
+    return out_glb
+
+
+class FalImageTo3DProvider:
+    """Async REST client for fal.ai Image-to-3D queue models (TRELLIS, Hunyuan3D-2, Hyper3D Rodin).
+
+    Submits a cutout PNG as a data URI to ``https://queue.fal.run/{model_id}``, polls
+    ``status_url`` until ``COMPLETED``, fetches ``response_url``, and downloads ``model_mesh.url``.
+    """
+
+    name = "fal_img23d"
+    default_env_var = "FAL_KEY"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model_id: str = "fal-ai/trellis",
+        queue_base: str = "https://queue.fal.run",
+        poll_interval_s: float = 2.0,
+        timeout_s: float = 300.0,
+        extra_params: dict | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ):
+        self.api_key = api_key if api_key is not None else os.environ.get(self.default_env_var)
+        self.model_id = model_id.strip("/")
+        self.queue_base = queue_base.rstrip("/")
+        self.poll_interval_s = poll_interval_s
+        self.timeout_s = timeout_s
+        self.extra_params = dict(extra_params or {})
+        self._sleep = sleep_fn
+
+    def generate(self, part_name: str, brief_json: Path, *, cutout_png: Path | None = None,
+                 output_dir: Path, feedback_json: Path | None = None, round_idx: int = 1) -> list[Path]:
+        if not self.api_key:
+            raise RuntimeError(
+                f"FalImageTo3DProvider requires an API key (set {self.default_env_var} or pass api_key=...)."
+            )
+        if cutout_png is None or not Path(cutout_png).is_file():
+            raise ValueError(f"FalImageTo3DProvider requires an existing cutout_png for {part_name!r}")
+
+        headers = {"Authorization": f"Key {self.api_key}"}
+        image_key = "input_image_url" if "hunyuan" in self.model_id.lower() else "image_url"
+        payload = {image_key: _png_data_uri(Path(cutout_png)), **self.extra_params}
+        if "seed" not in payload and round_idx > 1:
+            payload["seed"] = 1000 + int(round_idx)
+
+        submit_url = f"{self.queue_base}/{self.model_id}"
+        submitted = _json_request(submit_url, headers=headers, payload=payload, timeout_s=min(60.0, self.timeout_s))
+        status_url = submitted.get("status_url")
+        response_url = submitted.get("response_url")
+        if not status_url or not response_url:
+            raise RuntimeError(f"Fal queue submit returned unexpected payload: {submitted}")
+
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            state = _json_request(status_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            status = str(state.get("status", "")).upper()
+            if status == "COMPLETED":
+                break
+            if status in ("FAILED", "CANCELLED", "ERROR"):
+                raise RuntimeError(f"Fal Image-to-3D task failed for {part_name!r}: {state}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for Fal Image-to-3D task ({self.model_id}) after {self.timeout_s}s")
+            self._sleep(self.poll_interval_s)
+
+        result = _json_request(response_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+        mesh_obj = result.get("model_mesh") or result.get("model_file") or result.get("glb")
+        glb_url = mesh_obj.get("url") if isinstance(mesh_obj, dict) else (mesh_obj if isinstance(mesh_obj, str) else None)
+        if not glb_url:
+            glb_url = result.get("glb_url")
+        if not glb_url:
+            raise RuntimeError(f"Fal response missing model_mesh.url for {part_name!r}: {result}")
+
+        out_glb = Path(output_dir) / f"{part_name}_fal_r{round_idx}.glb"
+        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+
+
+class TripoImageTo3DProvider:
+    """Async REST client for Tripo3D v3 (default) and legacy v2 Image-to-3D APIs.
+
+    Uploads ``cutout_png`` via ``POST /files`` to obtain a ``file_token``, submits
+    ``POST /generation/image-to-model`` with PBR textures enabled, polls ``GET /tasks/{task_id}``
+    until ``status == 'success'``, and downloads ``output.model_url``.
+    """
+
+    name = "tripo_img23d"
+    default_env_var = "TRIPO_API_KEY"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model: str = "v3.1-20260211",
+        api_base: str = "https://openapi.tripo3d.ai/v3",
+        pbr: bool = True,
+        texture: bool = True,
+        poll_interval_s: float = 2.0,
+        timeout_s: float = 300.0,
+        extra_params: dict | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ):
+        self.api_key = api_key if api_key is not None else os.environ.get(self.default_env_var)
+        self.model = model
+        self.api_base = api_base.rstrip("/")
+        self.pbr = pbr
+        self.texture = texture
+        self.poll_interval_s = poll_interval_s
+        self.timeout_s = timeout_s
+        self.extra_params = dict(extra_params or {})
+        self._sleep = sleep_fn
+
+    def _upload_file(self, cutout_png: Path, headers: dict[str, str]) -> str:
+        body, content_type = _encode_multipart(
+            {}, [("file", cutout_png.name, "image/png", cutout_png.read_bytes())]
+        )
+        up_headers = {**headers, "Content-Type": content_type}
+        upload_url = f"{self.api_base}/upload" if "/v2/" in self.api_base else f"{self.api_base}/files"
+        req = urllib.request.Request(upload_url, data=body, headers=up_headers, method="POST")
+        with urllib.request.urlopen(req, timeout=min(60.0, self.timeout_s)) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        data = payload.get("data", payload)
+        token = data.get("file_token") or data.get("image_token")
+        if not token:
+            raise RuntimeError(f"Tripo file upload did not return file_token: {payload}")
+        return str(token)
+
+    def generate(self, part_name: str, brief_json: Path, *, cutout_png: Path | None = None,
+                 output_dir: Path, feedback_json: Path | None = None, round_idx: int = 1) -> list[Path]:
+        if not self.api_key:
+            raise RuntimeError(
+                f"TripoImageTo3DProvider requires an API key (set {self.default_env_var} or pass api_key=...)."
+            )
+        if cutout_png is None or not Path(cutout_png).is_file():
+            raise ValueError(f"TripoImageTo3DProvider requires an existing cutout_png for {part_name!r}")
+
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        file_token = self._upload_file(Path(cutout_png), headers)
+
+        is_v2 = "/v2/" in self.api_base
+        if is_v2:
+            submit_url = f"{self.api_base}/task"
+            body = dict(
+                type="image_to_model",
+                file=dict(type="png", file_token=file_token),
+                model_version=self.model,
+                texture=self.texture,
+                pbr=self.pbr,
+                **self.extra_params,
+            )
+        else:
+            submit_url = f"{self.api_base}/generation/image-to-model"
+            body = dict(
+                input=file_token,
+                model=self.model,
+                texture=self.texture,
+                pbr=self.pbr,
+                **self.extra_params,
+            )
+        if "model_seed" not in body and round_idx > 1:
+            body["model_seed"] = 1000 + int(round_idx)
+
+        created = _json_request(submit_url, headers=headers, payload=body, timeout_s=min(60.0, self.timeout_s))
+        task_id = (created.get("data") or created).get("task_id")
+        if not task_id:
+            raise RuntimeError(f"Tripo task submission did not return task_id: {created}")
+
+        poll_url = f"{self.api_base}/task/{task_id}" if is_v2 else f"{self.api_base}/tasks/{task_id}"
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            polled = _json_request(poll_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            data = polled.get("data", polled)
+            status = str(data.get("status", "")).lower()
+            if status == "success":
+                break
+            if status in ("failed", "cancelled", "banned", "expired"):
+                raise RuntimeError(f"Tripo Image-to-3D task {task_id} failed for {part_name!r}: {data}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for Tripo task {task_id} after {self.timeout_s}s")
+            self._sleep(self.poll_interval_s)
+
+        output = data.get("output") or {}
+        glb_url = output.get("model_url") or output.get("pbr_model") or output.get("model") or output.get("base_model")
+        if not glb_url:
+            raise RuntimeError(f"Tripo task {task_id} succeeded without a model URL: {data}")
+
+        out_glb = Path(output_dir) / f"{part_name}_tripo_r{round_idx}.glb"
+        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+
+
+class MeshyImageTo3DProvider:
+    """Async REST client for Meshy OpenAPI v1 Image-to-3D (`https://api.meshy.ai/openapi/v1/image-to-3d`)."""
+
+    name = "meshy_img23d"
+    default_env_var = "MESHY_API_KEY"
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        ai_model: str = "meshy-5",
+        api_base: str = "https://api.meshy.ai/openapi/v1",
+        should_remesh: bool = True,
+        should_texture: bool = True,
+        enable_pbr: bool = True,
+        poll_interval_s: float = 2.0,
+        timeout_s: float = 360.0,
+        extra_params: dict | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ):
+        self.api_key = api_key if api_key is not None else os.environ.get(self.default_env_var)
+        self.ai_model = ai_model
+        self.api_base = api_base.rstrip("/")
+        self.should_remesh = should_remesh
+        self.should_texture = should_texture
+        self.enable_pbr = enable_pbr
+        self.poll_interval_s = poll_interval_s
+        self.timeout_s = timeout_s
+        self.extra_params = dict(extra_params or {})
+        self._sleep = sleep_fn
+
+    def generate(self, part_name: str, brief_json: Path, *, cutout_png: Path | None = None,
+                 output_dir: Path, feedback_json: Path | None = None, round_idx: int = 1) -> list[Path]:
+        if not self.api_key:
+            raise RuntimeError(
+                f"MeshyImageTo3DProvider requires an API key (set {self.default_env_var} or pass api_key=...)."
+            )
+        if cutout_png is None or not Path(cutout_png).is_file():
+            raise ValueError(f"MeshyImageTo3DProvider requires an existing cutout_png for {part_name!r}")
+
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        payload = dict(
+            image_url=_png_data_uri(Path(cutout_png)),
+            ai_model=self.ai_model,
+            should_remesh=self.should_remesh,
+            should_texture=self.should_texture,
+            enable_pbr=self.enable_pbr,
+            **self.extra_params,
+        )
+        submit_url = f"{self.api_base}/image-to-3d"
+        created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=min(60.0, self.timeout_s))
+        task_id = created.get("result") or created.get("id")
+        if not task_id:
+            raise RuntimeError(f"Meshy task submission did not return task ID: {created}")
+
+        poll_url = f"{self.api_base}/image-to-3d/{task_id}"
+        deadline = time.monotonic() + self.timeout_s
+        while True:
+            data = _json_request(poll_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            status = str(data.get("status", "")).upper()
+            if status == "SUCCEEDED":
+                break
+            if status in ("FAILED", "EXPIRED", "CANCELED", "CANCELLED"):
+                raise RuntimeError(f"Meshy Image-to-3D task {task_id} failed for {part_name!r}: {data}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for Meshy task {task_id} after {self.timeout_s}s")
+            self._sleep(self.poll_interval_s)
+
+        model_urls = (data.get("output") or {}).get("model_urls") or data.get("model_urls") or {}
+        glb_url = model_urls.get("glb")
+        if not glb_url:
+            raise RuntimeError(f"Meshy task {task_id} succeeded without model_urls.glb: {data}")
+
+        out_glb = Path(output_dir) / f"{part_name}_meshy_r{round_idx}.glb"
+        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+
+
+CLOUD_PROVIDERS = {
+    "fal": (FalImageTo3DProvider, "FAL_KEY"),
+    "tripo": (TripoImageTo3DProvider, "TRIPO_API_KEY"),
+    "meshy": (MeshyImageTo3DProvider, "MESHY_API_KEY"),
+}
+
+
+def build_cloud_provider(
+    provider_name: str,
+    *,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    model: str | None = None,
+    **kwargs,
+) -> CandidateProvider:
+    """Instantiate a native cloud Image-to-3D provider ('fal', 'tripo', or 'meshy')."""
+    key = provider_name.strip().lower()
+    if key not in CLOUD_PROVIDERS:
+        raise ValueError(f"Unknown cloud Image-to-3D provider {provider_name!r}; expected one of {sorted(CLOUD_PROVIDERS)}")
+    cls, default_env = CLOUD_PROVIDERS[key]
+    resolved_key = api_key if api_key is not None else os.environ.get(api_key_env or default_env)
+    if model:
+        if key == "fal":
+            kwargs["model_id"] = model
+        elif key == "tripo":
+            kwargs["model"] = model
+        elif key == "meshy":
+            kwargs["ai_model"] = model
+    return cls(api_key=resolved_key, **kwargs)
 
 
 def collect_candidates(
