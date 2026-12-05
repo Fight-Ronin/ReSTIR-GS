@@ -1,11 +1,14 @@
 """Pack orthographic UV charts and bake calibrated RGB-D observations into a PNG atlas."""
 from collections import defaultdict
+from io import BytesIO
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
-from .glb import srgb_to_linear
+from .glb import append_array, append_bytes, load_glb, save_glb, srgb_to_linear
 from .visibility import depth_buffer
 
 
@@ -363,11 +366,13 @@ def _uv_stats(parts, uv_per_part, size):
 
 def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=96, gutter_px=4,
                packing=None, linear_blend=False, exposure_compensation=False, depth_edge_guard=True,
-               inpaint_unbaked=False):
+               inpaint_unbaked=False, occluders=()):
     """Bake fit observations at texel centers.
 
     The UVs already include the packing gutter. Dilation fills all unoccupied pixels
     regardless of gutter width. Pass the packer's metadata to reuse its measurements.
+    Optional `occluders` are additional MeshPart-like objects included in visibility
+    depth buffers without occupying UV atlas space.
     """
     start = perf_counter()
     stats = dict(packing) if packing is not None else _uv_stats(parts, uv_per_part, texture_size)
@@ -383,9 +388,10 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     for i, part in enumerate(parts):
         mask = part_id == i
         color[mask] = part.colors[face[mask]]
-    vertices = np.concatenate([p.vertices for p in parts])
-    offsets = np.cumsum([0] + [len(p.vertices) for p in parts[:-1]])
-    faces = np.concatenate([p.faces + offset for p, offset in zip(parts, offsets)])
+    all_geom = [*parts, *occluders]
+    vertices = np.concatenate([p.vertices for p in all_geom])
+    offsets = np.cumsum([0] + [len(p.vertices) for p in all_geom[:-1]])
+    faces = np.concatenate([p.faces + offset for p, offset in zip(all_geom, offsets)])
     stamps = sorted(fit_stamps)
     selected = np.linspace(0, len(stamps) - 1, min(max_views, len(stamps)), dtype=int)
     observation = getattr(source, "texture_observation", source.observation)
@@ -442,3 +448,143 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     if exposure_compensation:
         stats["exposure_gain_range"] = [round(float(gains.min()), 4), round(float(gains.max()), 4)]
     return atlas, stats
+
+
+def rebake_glb_parts(
+    input_glb,
+    output_glb,
+    source,
+    part_names,
+    *,
+    fit_stamps=None,
+    texture_size=512,
+    max_views=48,
+    exposure_align=True,
+    inpaint_unbaked=True,
+    crease_deg=50.0,
+):
+    """Project calibrated HD capture photography onto upgraded low-poly parts inside a GLB.
+
+    Preserves every non-target node (including RoomShell's existing UV atlas and materials)
+    as well as each target node's local glTF transform/pivot so edit transfer stays exact.
+    """
+    from .room_export import MeshPart, smooth_corner_normals
+    from .room_transfer import _transform, mesh_nodes
+
+    start = perf_counter()
+    doc, binary = load_glb(Path(input_glb))
+    out_binary = bytearray(binary)
+    transform = np.asarray(source.capture_to_gltf, float)
+    nodes = mesh_nodes(doc, binary, transform)
+    wanted = set(part_names)
+    stamps = list(source.registered_stamps()) if fit_stamps is None else list(fit_stamps)
+
+    def _node_to_part(node):
+        verts = node.triangles.reshape(-1, 3)
+        uniq_v, inv = np.unique(np.round(verts, 6), axis=0, return_inverse=True)
+        # Re-use exact float64 coordinates for unique vertex slots.
+        exact_v = np.empty_like(uniq_v)
+        exact_v[inv] = verts
+        f = inv.reshape(-1, 3).astype(np.int32)
+        tri = exact_v[f]
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
+        colors = np.full((len(f), 3), 160, dtype=np.uint8)
+        return MeshPart(node.name, exact_v, f, n, colors)
+
+    all_parts = {n.index: _node_to_part(n) for n in nodes}
+    # Compute full parent world transform for every glTF node so target vertices map cleanly back to local space.
+    node_world = {}
+
+    def _collect_worlds(idx, parent):
+        w = parent @ _transform(doc["nodes"][idx])
+        node_world[idx] = w
+        for ch in doc["nodes"][idx].get("children", []):
+            _collect_worlds(ch, w)
+
+    for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
+        _collect_worlds(root, np.eye(4))
+
+    samplers = doc.setdefault("samplers", [])
+    sampler_idx = next(
+        (i for i, s in enumerate(samplers)
+         if s.get("magFilter") == 9729 and s.get("minFilter") == 9987
+         and s.get("wrapS") == 33071 and s.get("wrapT") == 33071),
+        None,
+    )
+    if sampler_idx is None:
+        sampler_idx = len(samplers)
+        samplers.append(dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071))
+
+    part_reports = {}
+    for node in nodes:
+        if node.name not in wanted and node.part_id not in wanted:
+            continue
+        # Allow two-sided normal cosine during visibility-gated baking so external/AI-generated GLBs
+        # with inconsistent or inward winding still bake all depth-visible front surfaces cleanly.
+        target_part = MeshPart(
+            all_parts[node.index].name, all_parts[node.index].vertices, all_parts[node.index].faces,
+            all_parts[node.index].normals, all_parts[node.index].colors, visual_only=True,
+        )
+        occluders = [p for idx, p in all_parts.items() if idx != node.index]
+        uvs, packing = pack_uv_atlas([target_part], texture_size=texture_size)
+        atlas, bake_stats = bake_atlas(
+            [target_part], uvs, source, stamps,
+            texture_size=texture_size, max_views=max_views, packing=packing,
+            linear_blend=exposure_align, exposure_compensation=exposure_align,
+            depth_edge_guard=True, inpaint_unbaked=inpaint_unbaked,
+            occluders=occluders,
+        )
+        png_buf = BytesIO()
+        Image.fromarray(atlas, mode="RGB").save(png_buf, format="PNG")
+        img_bv = append_bytes(doc, out_binary, png_buf.getvalue())
+        img_idx = len(doc.setdefault("images", []))
+        doc["images"].append(dict(bufferView=img_bv, mimeType="image/png", name=f"{node.name}_rebaked"))
+        tex_idx = len(doc.setdefault("textures", []))
+        doc["textures"].append(dict(sampler=sampler_idx, source=img_idx))
+        mat_idx = len(doc.setdefault("materials", []))
+        doc["materials"].append(dict(
+            name=f"{node.name}_RebakedPBR",
+            pbrMetallicRoughness=dict(baseColorTexture=dict(index=tex_idx), metallicFactor=0.0, roughnessFactor=0.82),
+            doubleSided=True,
+        ))
+
+        # Map world capture-space corners back into the node's exact local glTF frame (preserving pivot!).
+        world_to_local_gltf = np.linalg.inv(node_world[node.index]) @ transform
+        lin = world_to_local_gltf[:3, :3]
+        reverse_winding = float(np.linalg.det(lin)) < 0
+        corners_cap = target_part.vertices[target_part.faces]  # (F, 3, 3)
+        corner_normals_cap = smooth_corner_normals(
+            target_part.vertices, target_part.faces, target_part.normals, crease_deg=crease_deg
+        ).reshape(len(target_part.faces), 3, 3)
+        corner_uv = uvs[0].reshape(len(target_part.faces), 3, 2)
+        if reverse_winding:
+            corners_cap = corners_cap[:, ::-1]
+            corner_normals_cap = corner_normals_cap[:, ::-1]
+            corner_uv = corner_uv[:, ::-1]
+        pos_local = (corners_cap.reshape(-1, 3) @ lin.T + world_to_local_gltf[:3, 3]).astype("<f4")
+        norm_tf = np.linalg.inv(lin).T
+        norm_local = corner_normals_cap.reshape(-1, 3) @ norm_tf.T
+        norm_local /= np.maximum(np.linalg.norm(norm_local, axis=1, keepdims=True), 1e-20)
+        norm_local = norm_local.astype("<f4")
+        uv_local = corner_uv.reshape(-1, 2).astype("<f4")
+
+        p_acc = append_array(doc, out_binary, pos_local, "VEC3", 5126, 34962)
+        doc["accessors"][p_acc].update(min=pos_local.min(axis=0).tolist(), max=pos_local.max(axis=0).tolist())
+        n_acc = append_array(doc, out_binary, norm_local, "VEC3", 5126, 34962)
+        t_acc = append_array(doc, out_binary, uv_local, "VEC2", 5126, 34962)
+        prim = dict(attributes=dict(POSITION=p_acc, NORMAL=n_acc, TEXCOORD_0=t_acc), mode=4, material=mat_idx)
+        mesh_idx = len(doc["meshes"])
+        doc["meshes"].append(dict(name=f"{node.name}_rebaked", primitives=[prim]))
+        doc["nodes"][node.index]["mesh"] = mesh_idx
+        part_reports[node.name] = bake_stats
+
+    out_path = Path(output_glb)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_glb(out_path, doc, out_binary)
+    return dict(
+        output_glb=str(out_path),
+        rebaked_parts=sorted(part_reports),
+        elapsed_s=round(perf_counter() - start, 3),
+        parts=part_reports,
+    )

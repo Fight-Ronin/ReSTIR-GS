@@ -64,11 +64,25 @@ class CliTests(unittest.TestCase):
                 freeze.assert_called_once()
                 self.assertEqual(freeze.call_args.args[3], out)
                 self.assertEqual(freeze.call_args.kwargs, dict(complete_holes=True, smooth_iters=6))
+                main([*args, "--complete-holes", "--complete-planes", "--smooth", "4"])
+                self.assertEqual(freeze.call_args.kwargs,
+                                 dict(complete_holes=True, complete_planes=True, smooth_iters=4))
                 with self.assertRaises(SystemExit) as failure, redirect_stderr(StringIO()) as err:
                     main([*args, "--smooth", "-1"])
                 self.assertEqual(failure.exception.code, 2)
                 self.assertIn("--smooth must be nonnegative", err.getvalue())
-                freeze.assert_called_once()
+                self.assertEqual(freeze.call_count, 2)
+
+    def test_export_room_bake_v2_options(self):
+        export = self.enterContext(patch("playlatch.adapters.arkitscenes.export", return_value={"glb": "a.glb"}))
+        with redirect_stdout(StringIO()):
+            main(["export-room", "frozen", str(self.raw), "room",
+                  "--textured", "--texture-size", "1024", "--exposure-align", "--inpaint-unbaked"])
+        export.assert_called_once_with(
+            Path("frozen"), self.raw, Path("room"),
+            repair=False, selection=None, overlay=None,
+            textured=True, texture_size=1024, exposure_align=True, inpaint_unbaked=True,
+        )
 
     def test_tum_format_routing(self):
         from playlatch.adapters import tum_rgbd
