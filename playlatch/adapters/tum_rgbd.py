@@ -343,7 +343,9 @@ def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_
                                        repair_store_path=repair_store_path)
 
 
-def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False, overlay=None):
+def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False,
+                 extra_candidates=None, overlay=None):
     with TUMSource(raw_dir) as source:
         return room_upgrade.upgrade_room(v1_glb, selection_path, source, output_glb,
-                                         part_names=part_names, heal_floor=heal_floor, overlay=overlay)
+                                         part_names=part_names, heal_floor=heal_floor,
+                                         extra_candidates=extra_candidates, overlay=overlay)

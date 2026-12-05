@@ -149,7 +149,7 @@ def _classify(metrics):
     return "unresolved", [], "Insufficient or ambiguous compatible coverage."
 
 
-def _within_completion_envelope(node, reference):
+def _within_completion_envelope(node, reference, capture_to_gltf=None):
     """Bound legitimate 3D completion of a partial surface while blocking distant merges."""
     low = np.array(reference["bbox_min"], float)
     high = np.array(reference["bbox_max"], float)
@@ -159,10 +159,24 @@ def _within_completion_envelope(node, reference):
         return False
     node_lo = node.triangles.min(axis=(0, 1))
     node_hi = node.triangles.max(axis=(0, 1))
-    overshoot = np.maximum(0.0, np.maximum(low - node_lo, node_hi - high))
+    low_over = np.maximum(0.0, low - node_lo)
+    high_over = np.maximum(0.0, node_hi - high)
+    # Identify vertical support axis (downward toward floor in glTF -Y) if capture_to_gltf is given.
+    down_axis = None
+    down_sign = 0
+    if capture_to_gltf is not None:
+        up = np.linalg.inv(np.asarray(capture_to_gltf, float))[:3, :3] @ np.array([0.0, 1.0, 0.0])
+        axis = int(np.argmax(np.abs(up)))
+        if abs(up[axis]) >= 0.9:
+            down_axis = axis
+            down_sign = -1 if up[axis] > 0 else 1
     for axis in range(3):
-        limit = max(0.15, 0.25 * span) if extent[axis] >= 0.25 * span else max(1.0, 1.5 * span)
-        if overshoot[axis] > limit:
+        is_thin = extent[axis] < 0.25 * span
+        lat_limit = max(0.15, 0.25 * span)
+        comp_limit = max(1.0, 1.5 * span)
+        low_lim = comp_limit if (is_thin or (axis == down_axis and down_sign < 0)) else lat_limit
+        high_lim = comp_limit if (is_thin or (axis == down_axis and down_sign > 0)) else lat_limit
+        if low_over[axis] > low_lim or high_over[axis] > high_lim:
             return False
     return True
 
@@ -195,7 +209,9 @@ def _verify_completion_freespace(nodes, node_idx, reference, view_projections, *
             ext_ok += int((ext_valid & (np.abs(depth - z) <= depth_margin)).sum())
     tot_ratio = float(tot_fs / max(1, tot_seen))
     ext_ratio = float(ext_fs / ext_seen) if ext_seen > 0 else 0.0
-    verified = bool(views_with_depth >= 2 and tot_ratio <= 0.12 and ext_ratio <= 0.20)
+    ext_share_of_total = float(ext_fs / max(1, tot_seen))
+    ext_ok_gate = ext_ratio <= 0.20 or ext_share_of_total <= 0.06
+    verified = bool(views_with_depth >= 2 and tot_ratio <= 0.12 and ext_ok_gate)
     return dict(
         views_checked=len(view_projections),
         views_with_depth=views_with_depth,
@@ -259,7 +275,7 @@ def project_scene(nodes, k, pose, shape):
     return depth, faces, owners
 
 
-def decide_part(nodes, part, z, projection, reference=None, *, extra_views=None):
+def decide_part(nodes, part, z, projection, reference=None, *, extra_views=None, capture_to_gltf=None):
     depth, face, owners = projection
     owner = np.full(face.shape, -1, int)
     hit = face >= 0
@@ -292,7 +308,7 @@ def decide_part(nodes, part, z, projection, reference=None, *, extra_views=None)
             recall = count / max(1, mask_px)
             precision = count / max(1, visible_px)
             if (outside_reference and extra_views and count >= 25 and recall >= 0.55
-                    and precision >= 0.70 and _within_completion_envelope(node, reference)):
+                    and precision >= 0.70 and _within_completion_envelope(node, reference, capture_to_gltf)):
                 completion_check = _verify_completion_freespace(nodes, i, reference, extra_views)
                 if completion_check["verified"]:
                     outside_reference = False
@@ -518,7 +534,7 @@ def match_room(v2_glb, selection, source: CaptureSource, edits=None, *, v1_glb=N
         if decision["status"] == "rejected_overscope" and reference is not None:
             needs_check = any(
                 m["outside_reference"] and m["inside_px"] >= 25 and m["recall"] >= 0.55
-                and m["precision"] >= 0.70 and _within_completion_envelope(nodes[idx], reference)
+                and m["precision"] >= 0.70 and _within_completion_envelope(nodes[idx], reference, transform)
                 for idx, m in enumerate(decision["metrics"])
             )
             if needs_check:
@@ -532,7 +548,8 @@ def match_room(v2_glb, selection, source: CaptureSource, edits=None, *, v1_glb=N
                         )
                     extra.append(views[obs_stamp])
                 if len(extra) >= 2:
-                    decision = decide_part(nodes, part, z, projection, reference, extra_views=extra)
+                    decision = decide_part(nodes, part, z, projection, reference,
+                                           extra_views=extra, capture_to_gltf=transform)
         claimed.update(decision["recipients"])
         if originals and decision["status"] == "unresolved":
             unresolved.append((originals[0], decision))

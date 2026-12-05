@@ -443,6 +443,13 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
         gen = staged / "generated"
         gen.mkdir(parents=True)
         shutil.copyfile(template / "project.godot.in", staged / "project.godot")
+        addon = Path("addons/playlatch")
+        if (template / addon).is_dir():
+            shutil.copytree(template / addon, staged / addon)
+            project = staged / "project.godot"
+            if not re.search(r"^\s*\[editor_plugins\]\s*(?:;.*)?$", project.read_text(), re.M):
+                with project.open("a") as config:
+                    config.write('\n[editor_plugins]\nenabled=PackedStringArray("res://addons/playlatch/plugin.cfg")\n')
         for name in ("review.gd", "review.tscn"):
             shutil.copyfile(template / name, staged / name)
         for name in ("room_style.gd", "room_postprocess.gdshader"):

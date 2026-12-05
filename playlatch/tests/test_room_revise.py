@@ -166,7 +166,9 @@ func sample_attachments(room):
             "pending": node.has_meta("playlatch_pending") and node.get_meta("playlatch_pending"),
             "blocked": node.has_meta("playlatch_blocked") and node.get_meta("playlatch_blocked"),
             "has_pending": node.has_meta("playlatch_pending")}
+    var basis_x := trigger.global_basis.x
     return {"nodes": nodes, "score_delta": pickup.score - score_before,
+        "basis_x": [basis_x.x, basis_x.y, basis_x.z],
         "monitoring": trigger.monitoring, "monitorable": trigger.monitorable,
         "disabled": trigger.get_node("Shape").disabled, "spare_disabled": trigger.get_node("Spare").disabled,
         "connected": trigger.area_entered.is_connected(pickup.on_entered),
@@ -209,6 +211,7 @@ func sample(review, original):
             var state = PhysicsServer3D.body_get_state(body.get_rid(), PhysicsServer3D.BODY_STATE_TRANSFORM)
             physics_matches = body.get_child(0).shape is ConcavePolygonShape3D and state.is_equal_approx(mesh.global_transform)
         result.meshes[str(mesh.name)] = {"delta": [delta.x, delta.y, delta.z], "faces": faces,
+            "has_pending": mesh.has_meta("playlatch_pending"),
             "painted": painted, "changed": changed, "physics": physics_matches,
             "finish": finish.resource_path if finish else "", "roughness": finish.roughness if finish else -1}
     return result
@@ -330,12 +333,13 @@ class GodotRevisionTests(unittest.TestCase):
                            + ATTACHMENTS)
         self.authored.update({path: path.read_bytes() for path in (wrapper, listener)})
 
-    def assert_attachments(self, state, shift, status="active"):
+    def assert_attachments(self, state, shift, status="active", yaw=0.):
         seen = state["attachments"]
         active = status == "active"
         self.assertTrue(seen["placeholder_freed"])
         self.assertTrue(seen["connected"])
-        self.assertTrue(seen["basis_preserved"])
+        self.assertEqual(seen["basis_preserved"], yaw == 0.)
+        np.testing.assert_allclose(seen["basis_x"], [np.cos(.4 + yaw), 0., -np.sin(.4 + yaw)], atol=1e-5)
         self.assertEqual(seen["score_delta"], 17 if active else 0)
         self.assertEqual((seen["monitoring"], seen["monitorable"]), (active, active))
         self.assertEqual(seen["disabled"], not active)
@@ -347,7 +351,8 @@ class GodotRevisionTests(unittest.TestCase):
             self.assertEqual(node["blocked"], status == "blocked")
             self.assertEqual(node["process"], (3 if name == "Pickup" else 0) if active else 4)
         for name, x in (("Trigger", -2.85), ("Pickup", -2.12)):
-            np.testing.assert_allclose(nodes[name]["pos"], [x + shift, .12, -.38], atol=1.e-5)
+            pos = [np.cos(yaw) * x - np.sin(yaw) * .38 + shift, .12, -np.sin(yaw) * x - np.cos(yaw) * .38]
+            np.testing.assert_allclose(nodes[name]["pos"], pos, atol=1.e-5)
         return [nodes[name]["parent"] for name in ("Trigger", "Pickup")]
 
     def test_renamed_gameplay_nodes_keep_transform_and_live_signal(self):
@@ -400,17 +405,73 @@ class GodotRevisionTests(unittest.TestCase):
         self.assertIn("held 2 attachment(s)", state["hud"])
         self.assert_meshes(state, "M", 0)
 
+    def test_moved_merged_room_stays_unresolved(self):
+        doc, binary = glb.load_glb(self.work / "M.glb")
+        target = next(node for node in doc["nodes"] if node.get("name") == PART)
+        target["translation"] = [100, 0, 0]
+        glb.save_glb(self.work / "moved-merge.glb", doc, binary)
+        result = self.revise("moved-merge")
+        self.assertFalse(result["published"])
+        manifest = json.loads((self.room / result["manifest"]).read_text())
+        decision = manifest["parts"][0]["source_backed"]
+        self.assertEqual((decision["status"], decision["recipients"]), ("unresolved", []))
+        self.assertEqual(decision["total_src_covered_px"], 0)
+
     def test_unresolved_audit_holds_attachments_without_a_recipient(self):
         self.install_attachments()
         doc, binary = glb.load_glb(self.base / "generated" / self.asset)
-        root, = doc["scenes"][doc["scene"]]["nodes"]
-        doc["nodes"][root]["translation"] = [100, 0, 0]
+        target = next(node for node in doc["nodes"] if node.get("name") == PART)
+        del target["mesh"]
         glb.save_glb(self.work / "unresolved.glb", doc, binary)
         result = self.revise("unresolved", allow_blocked=True)
         self.engine("--import")
         state = self.observe(result["glb"])["before"]
         self.assertEqual(self.assert_attachments(state, 0, "blocked"), ["BlockedAttachments"] * 2)
         self.assertIn(f"{PART} · blocked · held 2 attachment(s) (unresolved)", state["warnings"])
+
+    def test_relocated_confirm_cold_reopen_and_gameplay_attachment(self):
+        self.install_attachments()
+        # Blender's R revision has already renamed the tabletop and removed its ID.
+        doc, binary = glb.load_glb(self.work / "R.glb")
+        index, target = next((i, n) for i, n in enumerate(doc["nodes"]) if n.get("name") == PART + "_renamed")
+        self.assertNotIn("part_id", target.get("extras", {}))
+        yaw = np.deg2rad(30)
+        target.update(translation=[.8, 0, 0], rotation=[0., np.sin(yaw / 2), 0., np.cos(yaw / 2)])
+        glb.save_glb(self.work / "relocated.glb", doc, binary)
+        result = self.revise("relocated")
+        self.assertTrue(result["published"])
+        manifest = json.loads((self.room / result["manifest"]).read_text())
+        decision = manifest["parts"][0]["source_backed"]
+        self.assertEqual((decision["status"], decision["recipients"]), ("matched_relocated", [index]))
+        self.assertTrue(decision["translation_requires_confirmation"])
+        np.testing.assert_allclose(decision["relocation"]["translation_m"], [.8, 0., 0.], atol=1e-6)
+        self.assertAlmostEqual(decision["relocation"]["rotation_deg"], 30., places=5)
+        self.engine("--import")
+
+        def check_state(state, pending):
+            self.assertEqual(state["pending"], [PART] if pending else [])
+            shift = 0 if pending else .625
+            self.assert_meshes(state, "R", shift, external=True)
+            self.assertEqual(state["meshes"][target["name"]]["has_pending"], pending)
+            parents = self.assert_attachments(state, .8 + shift, "pending" if pending else "active", yaw)
+            self.assertEqual(parents[0], parents[1])
+            self.assertTrue(parents[0].startswith("Geometry/Revision/"))
+            self.assertEqual(Path(parents[0]).name, target["name"])
+
+        data = self.observe(result["glb"], "confirm")
+        check_state(data["before"], True)
+        check_state(data["after"], False)
+        store = Path(data["after"]["store"])
+        self.assertEqual(json.loads(store.read_text()), [
+            dict(v2_sha256=result["v2_sha256"], part_name=PART, decision="confirmed_relocated", recipients=[index])])
+        check_state(self.observe(result["glb"])["before"], False)
+
+        doc["asset"]["generator"] += " next revision"
+        glb.save_glb(self.work / "relocated-new.glb", doc, binary)
+        new = self.revise("relocated-new")
+        self.assertNotEqual(new["v2_sha256"], result["v2_sha256"])
+        self.engine("--import")
+        check_state(self.observe(new["glb"])["before"], True)
 
     def test_renamed_replays_color_and_move_on_cold_open(self):
         (self.room / "satin.tres").write_text((self.room / "tabletop.tres").read_text().replace("1.0", "0.35"))
@@ -431,11 +492,11 @@ class GodotRevisionTests(unittest.TestCase):
         before, after = snapshot["before"], snapshot["after"]
         self.assertEqual(before["pending"], [PART])
         self.assertEqual(before["warnings"], [])
-        self.assertIn("C confirm split", before["hud"])
-        self.assertIn("C confirm split", snapshot["walk_hud"])
+        self.assertIn("C confirm", before["hud"])
+        self.assertIn("C confirm", snapshot["walk_hud"])
         self.assert_meshes(before, "D", 0, external=True)
         self.assertEqual(after["pending"], [])
-        self.assertNotIn("C confirm split", after["hud"])
+        self.assertNotIn("C confirm", after["hud"])
         self.assert_meshes(after, "D", 0.625, external=True)
         store = Path(after["store"]).resolve()
         self.assertTrue(store.is_relative_to(self.home))

@@ -47,10 +47,11 @@ class CliTests(unittest.TestCase):
 
     def test_freeze_completion_options(self):
         out = self.raw / "frozen"
-        # Stub capture I/O and the expensive fusion, exercising both real adapters in between.
+        # Stub capture I/O and the expensive fusion, exercising each adapter in between.
         for fmt, module, reader, trajectory in (
             ("arkit", "arkitscenes", "CaptureReader", ([0, 1], ({"stamp": []}, {}))),
             ("tum", "tum_rgbd", "TUMSource", ([0, 1], [], {})),
+            ("polycam", "polycam", "PolycamSource", ([0, 1], [], {})),
         ):
             with (
                 self.subTest(fmt=fmt),
@@ -75,7 +76,22 @@ class CliTests(unittest.TestCase):
         tum = self.raw / "sequence"
         tum.mkdir()
         (tum / "rgb.txt").touch()
-        for fmt, raw in (("tum", str(self.raw)), ("auto", str(tum))):
+        self.check_format_routing(tum_rgbd, "tum", tum)
+
+    def test_polycam_format_routing(self):
+        from playlatch.adapters import polycam
+
+        for marker in ("keyframes/cameras", "transforms.json"):
+            root = self.raw / Path(marker).stem
+            root.mkdir()
+            if marker.endswith(".json"):
+                (root / marker).touch()
+            else:
+                (root / marker).mkdir(parents=True)
+            self.check_format_routing(polycam, "polycam", root)
+
+    def check_format_routing(self, adapter, name, capture):
+        for fmt, raw in ((name, str(self.raw)), ("auto", str(capture))):
             for command, function, args in (
                 ("freeze", "freeze", [raw, "frozen"]),
                 ("score", "score", [raw, "frozen"]),
@@ -85,7 +101,7 @@ class CliTests(unittest.TestCase):
                 ("revise-room", "revise_room", ["room", "v2", "marks", raw]),
             ):
                 with self.subTest(fmt=fmt, command=command), redirect_stdout(StringIO()):
-                    with patch.object(tum_rgbd, function, autospec=True, return_value={"published": True}) as call:
+                    with patch.object(adapter, function, autospec=True, return_value={"published": True}) as call:
                         main([command, *args, "--format", fmt])
                     call.assert_called_once()
                     self.assertEqual(call.call_args.args[:len(args)], tuple(map(Path, args)))

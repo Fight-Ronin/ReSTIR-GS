@@ -24,7 +24,7 @@ For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capt
 
 `freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
 
-To fill small depth gaps and apply six Taubin smoothing iterations, run `python -m playlatch freeze "$raw" "$work/frozen-completed" --complete-holes --smooth 6`. Both options also work independently with ARKitScenes or TUM. Either option activates missing-face color recovery. The optional `completion` entry in `freeze.json` counts synthesized triangles before simplification and recovered or fallback colors on the final mesh.
+To fill small depth gaps and apply six Taubin smoothing iterations, run `python -m playlatch freeze "$raw" "$work/frozen-completed" --complete-holes --smooth 6`. Both options also work independently with ARKitScenes, TUM or Polycam. Either option activates missing-face color recovery. The optional `completion` entry in `freeze.json` counts synthesized triangles before simplification and recovered or fallback colors on the final mesh.
 
 In a freshly exported room preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
 
@@ -39,7 +39,7 @@ python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
 
 ## TUM RGB-D input
 
-`freeze`, `score`, `pick-room`, `export-room`, `transfer-room` and `revise-room` accept `--format auto|arkit|tum` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+`freeze`, `score`, `pick-room`, `export-room`, `transfer-room` and `revise-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
 
 ```sh
 raw=outputs/playlatch/freiburg1-room/source/room.tgz
@@ -53,6 +53,51 @@ python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "
 Each RGB exposure uses the nearest depth image and ground-truth pose within 20 ms. Depth PNGs store unsigned 16-bit values at 5,000 units per metre, with zero for missing measurements. Sequence and archive names identify Freiburg 1, 2 and 3 calibration. Other names use the ROS pinhole default scaled to the image size. [TUM RGB camera calibration](https://cvg.cit.tum.de/_media/teaching/ss2023/mvg2023/material/chapter04_camera_calibration.pdf#page=13)
 
 To override calibration, place `intrinsics.json` beside the indices. It accepts a 3×3 `k` or `fx`, `fy`, `cx`, `cy` in pixels, optional image `width` and `height`, OpenCV `dist` coefficients, `depth_scale` in metres per unit, and a rigid 4×4 `capture_to_gltf` matrix. RGB and depth share a square-pixel output grid. Rectification uses bilinear sampling for RGB and nearest-neighbor sampling for depth. By default capture coordinates `(x, y, z)` become glTF `(x, z, -y)`. Exporting without a selection produces a room shell.
+
+## Polycam Raw and `transforms.json` input
+
+Pass the capture directory or a ZIP containing one capture at the archive root or inside one enclosing folder. For a Polycam Raw export, frames are paired by filename stem. For example, one exposure can contain these files.
+
+```text
+keyframes/images/0001.jpg
+keyframes/depth/0001.png
+keyframes/confidence/0001.png
+keyframes/cameras/0001.json
+```
+
+RGB can be JPEG or PNG. A matching image in `corrected_images/` takes precedence, with its `corrected_cameras/` calibration when present. The camera JSON supplies `fx`, `fy`, `cx`, `cy`, `width`, `height`, `timestamp` and the three camera-to-world rows `t_00` through `t_23`. Depth PNGs store unsigned 16-bit millimetres, with zero for missing depth. If a frame has a confidence PNG, reconstruction and picking use only level 2. Transfer and revision use all positive measured depths.
+
+A generic capture has a root `transforms.json` and registered images at the paths it specifies. The following one-frame excerpt shows the fields. Freeze needs at least five registered frames, and scoring needs three measured review frames in one one-second bin.
+
+```json
+{
+  "fl_x": 600, "fl_y": 610, "cx": 320, "cy": 240, "w": 640, "h": 480,
+  "depth_scale": 0.001, "coordinate_convention": "opengl",
+  "frames": [{
+    "file_path": "images/0001.png", "depth_file_path": "depth/0001.png",
+    "timestamp": 0.0,
+    "transform_matrix": [[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1]]
+  }]
+}
+```
+
+Frames can override the top-level calibration, pose convention and depth scale. `depth_scale` gives metres per stored unit and defaults to `0.001`. Poses are metric camera-to-world matrices. The default `opengl` camera looks along −Z with +Y up. Set `opencv` for a camera looking along +Z with +Y down. Timestamps are in seconds. Missing times are interpolated between known frames and use 30 frames per second outside that range.
+
+Polycam Raw preserves the ARKit Y-up world in glTF. For `transforms.json`, the adapter maps the Nerfstudio Z-up world to glTF as `(x, z, -y)`. Supply metric, Z-up poses for a custom COLMAP export. [Nerfstudio coordinate conventions](https://docs.nerf.studio/quickstart/data_conventions.html#coordinate-conventions)
+
+All frames use the first registered camera's image dimensions, scaled proportionally to a maximum long edge of 640 pixels. Intrinsics follow the resize. Non-square pixels are rectified about the principal point. Depth and confidence use nearest-neighbor sampling throughout. Draw selections on the picker preview to use this calibrated pixel grid.
+
+```sh
+raw=/path/to/iphone-capture.zip
+work=$(mktemp -d)
+python -m playlatch freeze "$raw" "$work/frozen" --format polycam
+python -m playlatch score "$raw" "$work/frozen"
+python -m playlatch pick-room "$work/frozen" "$raw" "$work/selection.json"
+python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "$work/selection.json"
+
+# The same workflow accepts a directory containing transforms.json and depth PNGs.
+python -m playlatch freeze /path/to/transforms-capture "$work/transforms-frozen" --format auto
+```
 
 ## Publish a room revision
 

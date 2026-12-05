@@ -105,9 +105,16 @@ def revise_room(args):
 
 
 def upgrade_room_cmd(args):
+    extra = {}
+    for spec in args.candidate or ():
+        if "=" not in spec:
+            raise SystemExit(f"upgrade-room: expected --candidate PART=PATH.glb, got {spec!r}")
+        part_name, path_str = spec.split("=", 1)
+        extra.setdefault(part_name, []).append(Path(path_str))
     result = args.adapter.upgrade_room(
         args.v1_glb, args.selection, args.raw_dir, args.output_glb,
-        part_names=args.parts, heal_floor=args.heal_floor, overlay=args.overlay,
+        part_names=args.parts, heal_floor=args.heal_floor,
+        extra_candidates=extra or None, overlay=args.overlay,
     )
     data = json.dumps(result, indent=2, allow_nan=False)
     if args.report:
@@ -199,6 +206,8 @@ def main(argv=None):
     upgrade.add_argument("raw_dir", type=Path)
     upgrade.add_argument("output_glb", type=Path)
     upgrade.add_argument("--parts", nargs="+", metavar="NAME", help="Only upgrade these selected parts")
+    upgrade.add_argument("--candidate", action="append", metavar="PART=PATH",
+                         help="External GLB candidate for a part (repeatable)")
     upgrade.add_argument("--heal-floor", action="store_true",
                          help="Add walkable floor patches beneath floor-standing upgraded parts")
     upgrade.add_argument("--overlay", type=Path, metavar="PATH",
@@ -207,8 +216,7 @@ def main(argv=None):
     upgrade.set_defaults(run=upgrade_room_cmd)
 
     for command in (capture, assess, picker, room, transfer, revise, upgrade):
-        formats = ("auto", "arkit", "tum") if command is upgrade else ("auto", "arkit", "tum", "polycam")
-        command.add_argument("--format", choices=formats, default="auto",
+        command.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto",
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
@@ -217,8 +225,6 @@ def main(argv=None):
     if hasattr(args, "format"):
         try:
             args.adapter = get_adapter(args.format, args.raw_dir)
-            if args.command == "upgrade-room" and not hasattr(args.adapter, "upgrade_room"):
-                upgrade.error("upgrade-room requires an ARKitScenes or TUM capture")
         except ValueError as exc:
             parser.error(str(exc))
     return args.run(args)

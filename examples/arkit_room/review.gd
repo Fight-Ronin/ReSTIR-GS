@@ -54,7 +54,7 @@ func update_status() -> void:
     if $Room.has_method("pending_confirmations"):
         var pending: Array = $Room.pending_confirmations()
         if not pending.is_empty():
-            $HUD/Status.text += "   ·   C confirm split: " + ", ".join(pending)
+            $HUD/Status.text += "   ·   C confirm: " + ", ".join(pending)
         for warning in $Room.diagnostics():
             $HUD/Status.text += "\n" + warning
     $HUD/Target.position.y = $HUD/Status.position.y + $HUD/Status.get_minimum_size().y + 4

@@ -191,6 +191,38 @@ class RoomUpgradeTests(unittest.TestCase):
         self.assertFalse(by_recipe["agent_hallucinated_block"]["accepted"])
         self.assertFalse(by_recipe["oriented_box"]["accepted"])
 
+    def test_external_glb_candidate_with_downward_leg_completion(self):
+        # Tall chair-like part (seat + backrest already tall in v1, legs missing in v1 -> completed downward in external GLB!)
+        ax_x, ax_y = np.array([1.0, 0.0]), np.array([0.0, 1.0])
+        seat = room_upgrade._make_box_local(np.array([0.0, 0.0]), 0.44, 0.44, ax_x, ax_y, -0.22, -0.18)
+        back = room_upgrade._make_box_local(np.array([0.0, -0.20]), 0.44, 0.04, ax_x, ax_y, -0.20, 0.22)
+        v1_chair = np.concatenate([seat, back])
+        # Thin legs reaching down to floor at z = -0.75 (0.53m below v1 lo_z, while v1 is already 0.44m tall!)
+        legs = [
+            room_upgrade._make_box_local(np.array([sx * 0.18, sy * 0.18]), 0.025, 0.025, ax_x, ax_y, -0.75, -0.22)
+            for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)
+        ]
+        true_chair = np.concatenate([v1_chair, *legs])
+        eyes = [(-0.8, 0.9, 0.55), (0.95, 0.65, 0.15), (-0.95, 0.55, 0.10)]
+        source, selection, tf = _build_synthetic_room(
+            self.work, "Chair", true_chair, self.floor_tris, eyes, [0.0, 0.0, -0.15],
+        )
+        v1 = _write_v1_glb(self.work / "v1_chair.glb", self.floor_tris, "Chair", v1_chair, tf)
+        ext_glb = _write_v1_glb(self.work / "agent_chair.glb", self.floor_tris, "Chair", true_chair, tf)
+        # Keep only the external chair node in ext_glb
+        doc, binary = load_glb(ext_glb)
+        doc["nodes"][0]["children"] = [2]
+        from playlatch.core.glb import save_glb
+        save_glb(ext_glb, doc, binary)
+
+        v2 = self.work / "v2_chair.glb"
+        report = room_upgrade.upgrade_room(v1, selection, source, v2,
+                                           extra_candidates={"Chair": [ext_glb]})
+        self.assertEqual(report["parts"][0]["selected_recipe"], "external:agent_chair")
+        manifest = match_room(v2, selection, source, v1_glb=v1)
+        sb = manifest["parts"][0]["source_backed"]
+        self.assertEqual((sb["status"], sb["blocked"]), ("matched_unique", False))
+
     def test_cli_upgrade_room_routing_and_report(self):
         report_path = self.work / "report.json"
         fake = dict(schema_version=1, upgraded_parts=["DiningTabletop"], healed_floor_faces=2, parts=[])
@@ -199,13 +231,14 @@ class RoomUpgradeTests(unittest.TestCase):
             adapter.upgrade_room.return_value = fake
             rc = cli.main([
                 "upgrade-room", "v1.glb", "sel.json", "raw", "v2.glb",
-                "--parts", "DiningTabletop", "--heal-floor",
-                "--overlay", "ov.png", "--report", str(report_path), "--format", "arkit",
+                "--parts", "DiningTabletop", "--candidate", "DiningTabletop=agent.glb",
+                "--heal-floor", "--overlay", "ov.png", "--report", str(report_path), "--format", "arkit",
             ])
         self.assertEqual(rc, 0)
         adapter.upgrade_room.assert_called_once_with(
             Path("v1.glb"), Path("sel.json"), Path("raw"), Path("v2.glb"),
-            part_names=["DiningTabletop"], heal_floor=True, overlay=Path("ov.png"),
+            part_names=["DiningTabletop"], heal_floor=True,
+            extra_candidates={"DiningTabletop": [Path("agent.glb")]}, overlay=Path("ov.png"),
         )
         self.assertEqual(json.loads(report_path.read_text()), fake)
 

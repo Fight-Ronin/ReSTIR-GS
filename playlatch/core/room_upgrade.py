@@ -31,10 +31,53 @@ from .room_transfer import (
 class UpgradeCandidate:
     recipe: str
     triangles: np.ndarray  # (F, 3, 3) capture-world metres
-    rgb: tuple[int, int, int]
+    rgb: tuple[int, int, int] | np.ndarray  # (3,) or (F, 3) uint8 sRGB
     is_floor_standing: bool = False
     is_completed_3d: bool = False
     metadata: dict | None = None
+
+
+def load_candidate_glb(path, capture_to_gltf, *, recipe=None, default_rgb=(205, 198, 188),
+                       is_floor_standing=True, is_completed_3d=True):
+    """Load an external GLB (from Blender bpy, an agent, or a 3D model) as an UpgradeCandidate."""
+    path = Path(path)
+    doc, binary = load_glb(path)
+    nodes = mesh_nodes(doc, binary, capture_to_gltf)
+    if not nodes:
+        raise ValueError(f"External candidate GLB contains no physical triangles: {path}")
+    tris = np.concatenate([n.triangles for n in nodes], axis=0)
+    # Read baseColorFactor per primitive when available so multi-material assets keep their colors.
+    face_colors = []
+    materials = doc.get("materials", [])
+    for n in nodes:
+        node_doc = doc["nodes"][n.index]
+        for prim in doc["meshes"][node_doc["mesh"]]["primitives"]:
+            if prim.get("mode", 4) in (0, 1, 2, 3):
+                continue
+            mat_i = prim.get("material")
+            rgb = default_rgb
+            if mat_i is not None and 0 <= mat_i < len(materials):
+                factor = materials[mat_i].get("pbrMetallicRoughness", {}).get("baseColorFactor")
+                if factor and len(factor) >= 3:
+                    lin = np.clip(np.asarray(factor[:3], float), 0.0, 1.0)
+                    srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * (lin ** (1.0 / 2.4)) - 0.055)
+                    rgb = tuple(int(np.clip(round(c * 255.0), 0, 255)) for c in srgb)
+            # Count triangles in this primitive
+            pos_count = doc["accessors"][prim["attributes"]["POSITION"]]["count"]
+            idx_count = doc["accessors"][prim["indices"]]["count"] if "indices" in prim else pos_count
+            mode = prim.get("mode", 4)
+            n_faces = idx_count // 3 if mode == 4 else max(0, idx_count - 2)
+            if n_faces:
+                face_colors.append(np.tile(np.asarray(rgb, dtype=np.uint8), (n_faces, 1)))
+    colors = np.vstack(face_colors) if face_colors and sum(len(c) for c in face_colors) == len(tris) else default_rgb
+    return UpgradeCandidate(
+        recipe=recipe or f"external:{path.stem}",
+        triangles=tris,
+        rgb=colors,
+        is_floor_standing=is_floor_standing,
+        is_completed_3d=is_completed_3d,
+        metadata=dict(source_glb=str(path)),
+    )
 
 
 def _up_basis(capture_to_gltf):
@@ -366,7 +409,8 @@ def generate_parametric_candidates(v1_node, shell_node, part, source: CaptureSou
     return candidates
 
 
-def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, reference, obs_views, depth_margin=0.08):
+def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, reference, obs_views,
+                     capture_to_gltf=None, depth_margin=0.08):
     """Score one candidate against multi-view calibrated RGB-D observations and room_transfer."""
     test_nodes = list(v1_nodes)
     orig = v1_nodes[target_idx]
@@ -380,7 +424,8 @@ def _score_candidate(candidate: UpgradeCandidate, v1_nodes, target_idx, part, re
 
     z0, proj0 = view_projs[0]
     decision = decide_part(test_nodes, part, z0, proj0, reference,
-                           extra_views=view_projs if len(view_projs) >= 2 else None)
+                           extra_views=view_projs if len(view_projs) >= 2 else None,
+                           capture_to_gltf=capture_to_gltf)
     metric = decision["metrics"][target_idx]
     fs = _verify_completion_freespace(test_nodes, target_idx, reference, view_projs, depth_margin=depth_margin)
 
@@ -449,8 +494,14 @@ def _triangles_to_gltf_buffers(tris_capture, rgb_u8, capture_to_gltf, pivot_gltf
     normals = np.divide(normals, np.maximum(lens, 1e-12))
     pos = local_tris.reshape(-1, 3).astype("<f4")
     norm = np.repeat(normals, 3, axis=0).astype("<f4")
-    lin = srgb_to_linear(np.asarray(rgb_u8, dtype=np.uint8))
-    col = np.tile(np.append(lin, 1.0).astype("<f4"), (len(pos), 1))
+    rgb_arr = np.asarray(rgb_u8, dtype=np.uint8)
+    if rgb_arr.ndim == 2 and len(rgb_arr) == len(local_tris):
+        lin = srgb_to_linear(rgb_arr)
+        rgba = np.column_stack([lin, np.ones(len(lin), dtype=float)]).astype("<f4")
+        col = np.repeat(rgba, 3, axis=0)
+    else:
+        lin = srgb_to_linear(rgb_arr.reshape(3))
+        col = np.tile(np.append(lin, 1.0).astype("<f4"), (len(pos), 1))
     idx = np.arange(len(pos), dtype="<u4")
     return pos, norm, col, idx, pivot_gltf
 
@@ -609,11 +660,15 @@ def upgrade_room(
 
         candidates = generate_parametric_candidates(v1_node, shell_node, part, source, transform)
         if extra_candidates and name in extra_candidates:
-            candidates.extend(extra_candidates[name])
+            for item in extra_candidates[name]:
+                if isinstance(item, (str, Path)):
+                    candidates.append(load_candidate_glb(item, transform))
+                else:
+                    candidates.append(item)
 
         scored = []
         for cand in candidates:
-            entry = _score_candidate(cand, v1_nodes, target_idx, part, reference, obs_views)
+            entry = _score_candidate(cand, v1_nodes, target_idx, part, reference, obs_views, capture_to_gltf=transform)
             scored.append((entry, cand))
         scored.sort(key=lambda pair: pair[0]["score"], reverse=True)
 
