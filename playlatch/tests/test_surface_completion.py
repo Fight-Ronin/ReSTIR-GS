@@ -273,6 +273,41 @@ class CompletionTests(unittest.TestCase):
         self.assertLess(out[4, 11, 4], -0.3)
         self.assertGreater(out[8, 11, 8], 0.3)
 
+    def test_convex_envelope_seals_distant_unobserved_ceiling_strip(self):
+        from playlatch.core.surface_completion import complete_dominant_planes
+
+        # 6-sided box envelope (i in [4, 24], j in [4, 24], k in [4, 20]).
+        # Ceiling (k=20) is only observed on i in [4, 12], leaving a huge 12-voxel strip
+        # (i in [13, 24]) completely unobserved — beyond local max_extend_voxels!
+        shape = (29, 29, 25)
+        ii, jj, kk = np.indices(shape)
+        s_lo_i, s_hi_i = (ii - 4.0) / 3.0, (24.0 - ii) / 3.0
+        s_lo_j, s_hi_j = (jj - 4.0) / 3.0, (24.0 - jj) / 3.0
+        s_floor, s_ceil = (kk - 4.0) / 3.0, (20.0 - kk) / 3.0
+        truth = np.clip(np.minimum.reduce([s_lo_i, s_hi_i, s_lo_j, s_hi_j, s_floor, s_ceil]), -1.0, 1.0).astype(np.float32)
+
+        known = np.zeros(shape, bool)
+        known[2:27, 2:27, 2:7] = True     # Floor
+        known[2:7, 2:27, 2:23] = True     # Wall i=4
+        known[22:27, 2:27, 2:23] = True   # Wall i=24
+        known[2:27, 2:7, 2:23] = True     # Wall j=4
+        known[2:27, 22:27, 2:23] = True   # Wall j=24
+        known[2:12, 2:27, 18:23] = True   # Only left half of ceiling observed!
+        free = np.zeros(shape, bool)
+        free[8:21, 8:21, 8:17] = True     # Confirmed interior air
+        field = np.ones(shape, np.float32)
+        field[known] = truth[known]
+
+        # Use a tiny local max_extend_voxels=3 so ONLY convex envelope bounding can reach i=19!
+        out, _, filled = complete_dominant_planes(field, known, free, min_plane_voxels=80, max_extend_voxels=3)
+        np.testing.assert_array_equal(out[known], field[known])
+        self.assertTrue((out[free] > 0).all())
+        # Distant unobserved ceiling at i=19, j=14, k=20 is cleanly sealed to zero-crossing!
+        self.assertTrue(filled[19, 14, 20])
+        np.testing.assert_allclose(out[19, 14, 20], 0.0, atol=0.15)
+        # Voxels strictly outside the outer walls (e.g. i=0 or i=28) remain untouched.
+        self.assertFalse(filled[0].any() or filled[-1].any())
+
 
 class RealRoomTests(unittest.TestCase):
     def test_frozen_slices(self):

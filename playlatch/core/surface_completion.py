@@ -161,17 +161,20 @@ def _extract_dominant_planes(field, surface_mask, *, max_planes=6, min_plane_vox
     return planes
 
 
-def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=6, min_plane_voxels=120,
-                                max_extend_voxels=14, slab_voxels=2.5):
+def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=8, min_plane_voxels=120,
+                                max_extend_voxels=22, slab_voxels=2.5, envelope_frac=0.96):
     """Propose analytic TSDF values on dominant planes strictly inside unobserved shadow voxels.
 
-    Returns (coords, values) where coords is (N, 3) int32 voxel indices outside known and
-    free_space, and values is (N,) float32 normalized TSDF values. Callers with calibrated
-    views can ray-test coords for free-space before committing them to the volume.
+    Envelope planes (planes where >= envelope_frac of all observed surface voxels lie on their
+    interior side, such as floors, ceilings, outer walls, or plazas) extend cleanly across the
+    convex half-space intersection of all envelope planes inside the observed scene bounds.
+    Interior planes extend only within a bounded local radius of their own inliers.
+    Callers with calibrated views should ray-test coords for free-space before committing.
     """
     field = np.asarray(field, dtype=np.float32)
     known, free_space = np.asarray(known, bool), np.asarray(free_space, bool)
     surface = known & ~free_space & (np.abs(field) < 0.55)
+    all_surface_pts = np.argwhere(surface)
     planes = _extract_dominant_planes(field, surface, max_planes=max_planes,
                                       min_plane_voxels=min_plane_voxels)
     if not planes:
@@ -179,50 +182,71 @@ def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=6, min_p
 
     shape = np.asarray(field.shape, int)
     slab_half = max(2, int(np.ceil(slab_voxels)))
+    scene_lo = np.maximum(1, all_surface_pts.min(axis=0) - slab_half)
+    scene_hi = np.minimum(shape - 2, all_surface_pts.max(axis=0) + slab_half)
+
+    # Classify purely geometric outer envelope planes vs interior planes.
+    is_envelope = [
+        float((all_surface_pts @ n_p + d_p >= -3.5).mean()) >= envelope_frac
+        for n_p, d_p, _, _ in planes
+    ]
+    env_planes = [(idx, planes[idx][0], planes[idx][1]) for idx, flag in enumerate(is_envelope) if flag]
+
     # Track minimum (most interior/solid) CSG signed distance across intersecting planes
-    # so concave corners (e.g. floor meeting wall) form crisp watertight seams.
+    # so concave corners (e.g. floor meeting wall or ceiling meeting wall) form crisp seams.
     best_val = np.full(field.shape, np.inf, np.float32)
     proposed = np.zeros(field.shape, bool)
     blocked = known | free_space
 
-    for n_plane, d_plane, inv_trunc, inlier_ijk in planes:
+    for p_idx, (n_plane, d_plane, inv_trunc, inlier_ijk) in enumerate(planes):
         # Build orthonormal 2D tangent basis (u, v) on the plane.
         ref_axis = np.array([1.0, 0.0, 0.0]) if abs(n_plane[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
         u_ax = np.cross(n_plane, ref_axis)
         u_ax /= np.linalg.norm(u_ax)
         v_ax = np.cross(n_plane, u_ax)
 
-        proj_u = np.rint(inlier_ijk @ u_ax).astype(int)
-        proj_v = np.rint(inlier_ijk @ v_ax).astype(int)
-        u0, u1 = int(proj_u.min()), int(proj_u.max())
-        v0, v1 = int(proj_v.min()), int(proj_v.max())
-        pad = max(1, int(max_extend_voxels))
-        w_u = (u1 - u0 + 1) + 2 * pad
-        w_v = (v1 - v0 + 1) + 2 * pad
-        occ = np.zeros((w_u, w_v), bool)
-        occ[proj_u - u0 + pad, proj_v - v0 + pad] = True
-        # Seal interior occluded cutouts (e.g. under objects) and bounded perimeter shadows.
-        near_2d = ndimage.distance_transform_edt(~occ) <= max_extend_voxels
-        closed_2d = ndimage.binary_fill_holes(ndimage.binary_dilation(occ, iterations=2))
-        ext_2d = (near_2d | closed_2d) & ~occ
-        # Keep extensions within the observed bounding span (+ small corner margin).
-        margin = min(pad, max(2, int(max_extend_voxels // 2)))
-        span_mask = np.zeros_like(occ)
-        span_mask[pad - margin:w_u - pad + margin, pad - margin:w_v - pad + margin] = True
-        ext_2d &= span_mask
-        eu, ev = np.nonzero(ext_2d)
-        if not len(eu):
-            continue
+        if is_envelope[p_idx]:
+            # Envelope plane spans the full observed scene footprint, bounded by all other
+            # envelope half-spaces (e.g. ceiling meets all 4 walls; floor reaches behind sofas).
+            ref_pts = all_surface_pts
+            proj_u = np.rint(ref_pts @ u_ax).astype(int)
+            proj_v = np.rint(ref_pts @ v_ax).astype(int)
+            u0, u1 = int(proj_u.min()) - slab_half, int(proj_u.max()) + slab_half
+            v0, v1 = int(proj_v.min()) - slab_half, int(proj_v.max()) + slab_half
+            u_grid, v_grid = np.meshgrid(np.arange(u0, u1 + 1, dtype=np.float64),
+                                         np.arange(v0, v1 + 1, dtype=np.float64), indexing="ij")
+            u_c, v_c = u_grid.ravel(), v_grid.ravel()
+        else:
+            proj_u = np.rint(inlier_ijk @ u_ax).astype(int)
+            proj_v = np.rint(inlier_ijk @ v_ax).astype(int)
+            u0, u1 = int(proj_u.min()), int(proj_u.max())
+            v0, v1 = int(proj_v.min()), int(proj_v.max())
+            pad = max(1, int(max_extend_voxels))
+            w_u = (u1 - u0 + 1) + 2 * pad
+            w_v = (v1 - v0 + 1) + 2 * pad
+            occ = np.zeros((w_u, w_v), bool)
+            occ[proj_u - u0 + pad, proj_v - v0 + pad] = True
+            near_2d = ndimage.distance_transform_edt(~occ) <= max_extend_voxels
+            closed_2d = ndimage.binary_fill_holes(ndimage.binary_dilation(occ, iterations=2))
+            ext_2d = (near_2d | closed_2d) & ~occ
+            margin = min(pad, max(2, int(max_extend_voxels // 2)))
+            span_mask = np.zeros_like(occ)
+            span_mask[pad - margin:w_u - pad + margin, pad - margin:w_v - pad + margin] = True
+            ext_2d &= span_mask
+            eu, ev = np.nonzero(ext_2d)
+            if not len(eu):
+                continue
+            u_c = (eu + u0 - pad).astype(np.float64)
+            v_c = (ev + v0 - pad).astype(np.float64)
+
         # Map 2D plane coordinates back to 3D voxel slab around the plane.
-        u_c = (eu + u0 - pad).astype(np.float64)
-        v_c = (ev + v0 - pad).astype(np.float64)
         base_3d = u_c[:, None] * u_ax + v_c[:, None] * v_ax - d_plane * n_plane
         offsets = np.arange(-slab_half, slab_half + 1, dtype=np.float64)
         pts = np.rint(base_3d[:, None, :] + offsets[None, :, None] * n_plane).reshape(-1, 3).astype(np.int32)
         in_bounds = (
-            (pts[:, 0] >= 1) & (pts[:, 0] < shape[0] - 1)
-            & (pts[:, 1] >= 1) & (pts[:, 1] < shape[1] - 1)
-            & (pts[:, 2] >= 1) & (pts[:, 2] < shape[2] - 1)
+            (pts[:, 0] >= scene_lo[0]) & (pts[:, 0] <= scene_hi[0])
+            & (pts[:, 1] >= scene_lo[1]) & (pts[:, 1] <= scene_hi[1])
+            & (pts[:, 2] >= scene_lo[2]) & (pts[:, 2] <= scene_hi[2])
         )
         pts = pts[in_bounds]
         if not len(pts):
@@ -231,6 +255,17 @@ def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=6, min_p
         pts = pts[free_ok]
         if not len(pts):
             continue
+        if is_envelope[p_idx] and len(env_planes) > 1:
+            # Keep only voxels inside the convex intersection of all other envelope planes.
+            inside = np.ones(len(pts), bool)
+            pts_f = pts.astype(np.float64)
+            for other_idx, n_other, d_other in env_planes:
+                if other_idx == p_idx:
+                    continue
+                inside &= (pts_f @ n_other + d_other) >= -(slab_half + 1.0)
+            pts = pts[inside]
+            if not len(pts):
+                continue
         # Deduplicate integer voxel indices before writing analytic TSDF values.
         lin = (pts[:, 0].astype(np.int64) * shape[1] + pts[:, 1]) * shape[2] + pts[:, 2]
         _, uniq = np.unique(lin, return_index=True)
@@ -247,8 +282,8 @@ def propose_plane_shadow_voxels(field, known, free_space, *, max_planes=6, min_p
     return coords, values
 
 
-def complete_dominant_planes(field, known, free_space, *, max_planes=6, min_plane_voxels=120,
-                             max_extend_voxels=14, slab_voxels=2.5):
+def complete_dominant_planes(field, known, free_space, *, max_planes=8, min_plane_voxels=120,
+                             max_extend_voxels=22, slab_voxels=2.5):
     """Extend dominant planar surfaces across unobserved shadow voids without entering free space."""
     result = np.array(field, dtype=np.float32, copy=True)
     known, free_space = np.asarray(known, bool), np.asarray(free_space, bool)

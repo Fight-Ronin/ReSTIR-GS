@@ -229,7 +229,9 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
                     cand_mask = np.zeros_like(known)
                     cand_mask[kept_c[:, 0], kept_c[:, 1], kept_c[:, 2]] = True
                     from scipy.ndimage import binary_propagation
-                    connected = binary_propagation(binary_dilation(measured) & cand_mask, mask=cand_mask)
+                    connected = binary_propagation(
+                        binary_dilation(measured, iterations=2) & cand_mask, mask=cand_mask
+                    )
                     if connected.any():
                         val_grid = np.zeros_like(field)
                         val_grid[kept_c[:, 0], kept_c[:, 1], kept_c[:, 2]] = kept_v
