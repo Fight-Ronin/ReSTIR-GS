@@ -8,6 +8,8 @@ Edit an exported PlayLatch room in Blender and publish the revision back to its 
 2. Start with an empty scene. The bridge imports into the current scene and exports its contents, so remove the startup cube and any unrelated objects you do not want in the GLB.
 3. In the 3D Viewport, press **N** and open **PlayLatch**. Set **Room Dir** to the installed Godot room containing `room.tscn` and `generated/layout.tscn`. Click **Import Installed Room GLB**. The status shows the mesh and tag counts. For a previously published room, the importer uses the original PlayLatch reference recorded in its layout. To continue a prior Blender edit, reopen the saved `.blend`.
 
+Import reads the room’s `README.md` to fill **Selection JSON**, **Raw Capture**, and **Format** when available. It also looks for **Python** in the active virtual environment, the temporary PlayLatch repair environment, and then on your path. Click **Auto-Fill from Room** to repeat detection without importing another mesh. Both actions preserve paths you entered and any explicit format.
+
 ## Edit and export
 
 Select a mesh to inspect its `part_id` and `visual_only` in the panel. You can subdivide or decimate geometry, rename an object, split a mesh, or relocate a part. Keep the original `part_id` when renaming a part. After splitting, inspect the tags on both pieces. The transfer manifest records how PlayLatch matched the revised geometry.

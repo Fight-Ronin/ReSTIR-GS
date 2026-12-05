@@ -3,11 +3,13 @@ import copy
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -28,9 +30,34 @@ func _initialize():
 func inspect_room():
     var args = OS.get_cmdline_user_args()
     var panel = load("res://addons/playlatch/panel.gd").new()
+    if args[0] == "prefs":
+        panel.prefs_store_path = args[1]
     root.add_child(panel)
     var result = {}
     match args[0]:
+        "prefs":
+            result.detected = panel.detect_python_executable()
+            result.parsed = panel.parse_readme_paths()
+            result.initial = {}
+            for key in panel._paths:
+                result.initial[key] = panel._paths[key].text
+            result.initial["Heal floor"] = panel._heal.button_pressed
+            if args.size() > 2:
+                var edits = JSON.parse_string(args[2])
+                for key in panel._paths:
+                    panel._paths[key].text = edits[key]
+                panel._heal.button_pressed = edits["Heal floor"]
+                if args[3] == "save":
+                    panel.save_prefs()
+                elif args[3] != "close":
+                    for button in panel.find_children("*", "Button", true, false):
+                        if button.text == args[3]:
+                            button.pressed.emit()
+                if args[3] != "close":
+                    panel._paths.Python.text = "unsaved edit"
+                    panel.load_prefs()
+                    result.reloaded = panel._paths.Python.text
+            result.prefs_path = ProjectSettings.globalize_path(panel.prefs_store_path)
         "revise":
             result.args = panel.build_revise_args(args[2], args[3], args[4])
             result.code = panel.run_revise(args[1], args[2], args[3], args[4])
@@ -198,6 +225,53 @@ class EditorPluginTests(unittest.TestCase):
         project = self.room / "project.godot"
         project.write_text(project.read_text().replace('"res://addons/playlatch/plugin.cfg")',
                            '"res://addons/playlatch/plugin.cfg", "res://addons/test_driver/plugin.cfg")'))
+
+    def test_detect_paths_and_restore_room_preferences(self):
+        raw = self.room.parent / "artist's raw capture"
+        selection = self.room.parent / "selected parts.json"
+        raw.mkdir()
+        selection.touch()
+        command = shlex.join(["python", "-m", "playlatch", "export-room", "frozen",
+                              raw.name, str(self.room), "--selection", str(selection)])
+        (self.room / "README.md").write_text(
+            "python -m playlatch export-room x wrong z\n```sh\n" + command + "\n```\n")
+        venv = self.room.parent / "venv"
+        tmp = self.room.parent / "tmp"
+        active, repair = venv / "bin/python", tmp / "playlatch-repair-venv/bin/python"
+        for path in (active, repair):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        store = self.home / "isolated" / "prefs.json"
+        with patch.dict(os.environ, VIRTUAL_ENV=str(venv), TMPDIR=str(tmp) + "/"):
+            state = self.inspect("prefs", "")
+            self.assertEqual(state["parsed"], dict(raw_dir=str(raw), selection=str(selection)))
+            self.assertEqual(state["detected"], str(active))
+            self.assertEqual(state["initial"], {"Python": str(active), "Raw directory": str(raw),
+                             "Selection": str(selection), "Part": "", "Heal floor": True,
+                             "v2.glb": "", "Candidate GLB": ""})
+            self.assertEqual(Path(state["prefs_path"]).parts[-2:],
+                             ("playlatch_panel", state["room_id"] + ".json"))
+            active.unlink()
+            edits = {"Python": "/custom interpreter", "Selection": "", "Raw directory": "/custom raw",
+                     "v2.glb": "edited.glb", "Candidate GLB": "candidate.glb",
+                     "Part": PART, "Heal floor": False}
+            for action in ("save", "Revise from GLB...", "Upgrade & Publish"):
+                with self.subTest(action=action):
+                    edits["Part"] = action
+                    state = self.inspect("prefs", store, json.dumps(edits), action)
+                    self.assertEqual(state["detected"], str(repair))
+                    self.assertEqual(state["reloaded"], edits["Python"])
+                    self.assertEqual(json.loads(store.read_text()), edits)
+                    self.assertEqual(self.inspect("prefs", store)["initial"], edits)
+            repair.unlink()
+            selection.unlink()
+            raw.rmdir()
+            state = self.inspect("prefs", "")
+            fallback = "/tmp/playlatch-repair-venv/bin/python"
+            self.assertEqual(state["detected"], fallback if Path(fallback).is_file() else "python3")
+            self.assertEqual(state["parsed"], {})
+            self.inspect("prefs", "", json.dumps(edits), "close")
+            self.assertEqual(self.inspect("prefs", "")["initial"], edits)
 
     def test_docked_style_picker_and_automatic_import(self):
         self.install_editor_driver()

@@ -1,8 +1,11 @@
 """Edit and publish PlayLatch rooms with Blender's built-in glTF tools."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -24,6 +27,71 @@ bl_info = {
     "description": "Edit room meshes and publish matched revisions to Godot",
     "category": "Import-Export",
 }
+
+
+def detect_python_bin() -> str:
+    candidates = []
+    if venv := os.environ.get("VIRTUAL_ENV"):
+        candidates.append(Path(venv) / "bin/python")
+    if tmpdir := os.environ.get("TMPDIR"):
+        candidates.append(Path(tmpdir) / "playlatch-repair-venv/bin/python")
+    candidates.append(Path("/tmp/playlatch-repair-venv/bin/python"))
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return shutil.which("python3") or "python3"
+
+
+def detect_room_defaults(room_dir: Path) -> dict:
+    """Recover available inputs from the exporter's shell-quoted reproduction command."""
+    defaults = {"python_bin": detect_python_bin(), "capture_format": "auto"}
+    room = Path(room_dir).absolute()
+    try:
+        lines = (room / "README.md").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return defaults
+
+    in_shell = False
+    for line in lines:
+        line = line.strip()
+        if line.startswith("```"):
+            in_shell = line == "```sh"
+            continue
+        if not in_shell or not line.startswith("python"):
+            continue
+        try:
+            args = shlex.split(line)
+        except ValueError:
+            continue
+        if args[:4] != ["python", "-m", "playlatch", "export-room"] or len(args) < 7:
+            continue
+        paths = {"raw_dir": args[5]}
+        for index in range(7, len(args) - 1):
+            if args[index] == "--selection":
+                paths["selection_path"] = args[index + 1]
+            elif args[index] == "--format" and args[index + 1] in ("auto", "arkit", "tum", "polycam"):
+                defaults["capture_format"] = args[index + 1]
+        for key, value in paths.items():
+            if not value:
+                continue
+            for base in (Path.cwd(), room, *room.parents):
+                path = base / value
+                if path.is_file() or (key == "raw_dir" and path.is_dir()):
+                    defaults[key] = str(path)
+                    break
+        break
+    return defaults
+
+
+def _autofill_paths(settings, room):
+    count = 0
+    editable_defaults = {"python_bin": "python3", "capture_format": "auto"}
+    for key, value in detect_room_defaults(room).items():
+        current = getattr(settings, key)
+        if current != value and (not current.strip() or current == editable_defaults.get(key)):
+            setattr(settings, key, value)
+            count += 1
+    return count
 
 
 def find_installed_room_glb(room_dir: Path) -> Path:
@@ -164,6 +232,19 @@ if bpy is not None:
                                     description="Publish with blocked edits disabled")
         last_status: StringProperty(name="Status", default="")
 
+    class PLAYLATCH_OT_autofill_paths(bpy.types.Operator):
+        bl_idname = "playlatch.autofill_paths"
+        bl_label = "Auto-Fill from Room"
+        bl_options = {"REGISTER", "UNDO"}
+
+        def execute(self, context):
+            settings = context.scene.playlatch
+            try:
+                count = _autofill_paths(settings, _path(settings.room_dir, "Room Dir"))
+                return _finish(self, settings, f"Populated {count} fields")
+            except (OSError, ValueError) as error:
+                return _finish(self, settings, error, False)
+
     class PLAYLATCH_OT_import_room_glb(bpy.types.Operator):
         bl_idname = "playlatch.import_room_glb"
         bl_label = "Import Installed Room GLB"
@@ -172,7 +253,8 @@ if bpy is not None:
         def execute(self, context):
             settings = context.scene.playlatch
             try:
-                asset = find_installed_room_glb(_path(settings.room_dir, "Room Dir"))
+                room = _path(settings.room_dir, "Room Dir")
+                asset = find_installed_room_glb(room)
                 before = set(context.scene.objects)
                 importer = bpy.ops.import_scene.gltf
                 options = {"filepath": str(asset)}
@@ -182,6 +264,7 @@ if bpy is not None:
                     raise RuntimeError("glTF import cancelled")
                 meshes = [obj for obj in context.scene.objects if obj not in before and obj.type == "MESH"]
                 tagged = sum("part_id" in obj for obj in meshes)
+                _autofill_paths(settings, room)
                 return _finish(self, settings, f"Imported {asset.name}: {len(meshes)} meshes, {tagged} part_id tags")
             except (OSError, ValueError, RuntimeError) as error:
                 return _finish(self, settings, error, False)
@@ -271,7 +354,9 @@ if bpy is not None:
             for key in ("room_dir", "selection_path", "raw_dir", "v2_glb_path",
                         "python_bin", "capture_format", "allow_blocked"):
                 layout.prop(settings, key)
-            layout.operator("playlatch.import_room_glb")
+            row = layout.row(align=True)
+            row.operator("playlatch.import_room_glb")
+            row.operator("playlatch.autofill_paths")
             layout.operator("playlatch.export_v2_glb")
             layout.operator("playlatch.publish_revision")
             if settings.last_status:
@@ -280,7 +365,7 @@ if bpy is not None:
                 for line in textwrap.wrap(settings.last_status, width=width):
                     box.label(text=line)
 
-    _classes = (PlayLatchSettings, PLAYLATCH_OT_import_room_glb, PLAYLATCH_OT_tag_part_id,
+    _classes = (PlayLatchSettings, PLAYLATCH_OT_autofill_paths, PLAYLATCH_OT_import_room_glb, PLAYLATCH_OT_tag_part_id,
                 PLAYLATCH_OT_export_v2_glb, PLAYLATCH_OT_publish_revision, VIEW3D_PT_playlatch)
 
 

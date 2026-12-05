@@ -5,6 +5,11 @@ const DECISIONS := {"matched_split": "confirmed_split", "matched_relocated": "co
 
 var project_root := "res://"
 var room_id := ""
+@export var prefs_store_path: String = "":
+    get:
+        if prefs_store_path.is_empty() and not room_id.is_empty():
+            return "user://playlatch_panel/%s.json" % room_id.validate_filename()
+        return prefs_store_path
 var manifest_name := ""
 var v2_sha256 := ""
 var repair_store_path := ""
@@ -16,6 +21,8 @@ var _header: Label
 var _rows: VBoxContainer
 var _notice: Label
 var _paths := {}
+var _heal: CheckBox
+var _loaded_prefs := {}
 var _preview: MeshInstance3D
 var _reference_glb := ""
 
@@ -28,6 +35,157 @@ func _read_json(path: String) -> Variant:
     if parser.parse(file.get_as_text()) != OK:
         return null
     return parser.data
+
+
+func detect_python_executable() -> String:
+    var candidates := PackedStringArray()
+    var venv := OS.get_environment("VIRTUAL_ENV")
+    var tmpdir := OS.get_environment("TMPDIR")
+    if not venv.is_empty():
+        candidates.append(venv.path_join("bin/python"))
+    if not tmpdir.is_empty():
+        candidates.append(tmpdir.path_join("playlatch-repair-venv/bin/python"))
+    candidates.append("/tmp/playlatch-repair-venv/bin/python")
+    for path in candidates:
+        if FileAccess.file_exists(path):
+            return path
+    return "python3"
+
+
+# The exporter writes shlex.join(argv). Adjacent quoted and unquoted pieces form one word.
+func _shell_words(line: String) -> PackedStringArray:
+    var words := PackedStringArray()
+    var word := ""
+    var quote := ""
+    var started := false
+    var index := 0
+    while index < line.length():
+        var ch := line[index]
+        index += 1
+        if ch == "\\" and quote != "'":
+            if index == line.length():
+                return PackedStringArray()
+            if quote.is_empty() or line[index] in ['"', "\\", "$", "`"]:
+                ch = line[index]
+                index += 1
+            word += ch
+        elif not quote.is_empty():
+            if ch == quote:
+                quote = ""
+            else:
+                word += ch
+        elif ch in ["'", '"']:
+            quote = ch
+        elif ch in [" ", "\t"]:
+            if started:
+                words.append(word)
+            word = ""
+            started = false
+            continue
+        else:
+            word += ch
+        started = true
+    if not quote.is_empty():
+        return PackedStringArray()
+    if started:
+        words.append(word)
+    return words
+
+
+func _existing_path(value: String, root: String, allow_dir: bool) -> String:
+    if value.is_empty():
+        return ""
+    var candidates := PackedStringArray()
+    if value.is_absolute_path():
+        candidates.append(value)
+    else:
+        var cwd := DirAccess.open(".")
+        if cwd:
+            candidates.append(cwd.get_current_dir().path_join(value))
+        var launch_dir := OS.get_environment("PWD")
+        if launch_dir.is_absolute_path():
+            candidates.append(launch_dir.path_join(value))
+        var base := ProjectSettings.globalize_path(root).simplify_path()
+        while not base.is_empty():
+            candidates.append(base.path_join(value))
+            var parent := base.get_base_dir()
+            if parent == base:
+                break
+            base = parent
+    for path in candidates:
+        if FileAccess.file_exists(path) or (allow_dir and DirAccess.dir_exists_absolute(path)):
+            return path if value.is_absolute_path() else path.simplify_path()
+    return ""
+
+
+func parse_readme_paths(root: String = "res://") -> Dictionary:
+    var result := {}
+    var file := FileAccess.open(root.path_join("README.md"), FileAccess.READ)
+    if not file:
+        return result
+    var in_shell := false
+    while file.get_position() < file.get_length():
+        var line := file.get_line().strip_edges()
+        if line.begins_with("```"):
+            in_shell = line == "```sh"
+        elif in_shell and line.begins_with("python"):
+            var args := _shell_words(line)
+            if args.size() < 7 or args.slice(0, 4) != PackedStringArray(["python", "-m", "playlatch", "export-room"]):
+                continue
+            var raw := _existing_path(args[5], root, true)
+            if not raw.is_empty():
+                result.raw_dir = raw
+            var index := args.find("--selection", 7)
+            if index >= 0 and index + 1 < args.size():
+                var selection := _existing_path(args[index + 1], root, false)
+                if not selection.is_empty():
+                    result.selection = selection
+            break
+    return result
+
+
+func _panel_values() -> Dictionary:
+    var values := {"Heal floor": _heal.button_pressed}
+    for key in _paths:
+        values[key] = _paths[key].text
+    return values
+
+
+func save_prefs() -> void:
+    if prefs_store_path.is_empty() or not _heal:
+        return
+    var values := _panel_values()
+    var path := ProjectSettings.globalize_path(prefs_store_path)
+    if DirAccess.make_dir_recursive_absolute(path.get_base_dir()) == OK:
+        var temp := path + "." + Crypto.new().generate_random_bytes(12).hex_encode()
+        var file := FileAccess.open(temp, FileAccess.WRITE)
+        if file:
+            var saved := file.store_string(JSON.stringify(values) + "\n")
+            file.close()
+            if saved and DirAccess.rename_absolute(temp, path) == OK:
+                _loaded_prefs = values
+                return
+            DirAccess.remove_absolute(temp)
+    push_warning("Could not save PlayLatch panel preferences to " + path)
+
+
+func load_prefs() -> void:
+    if not _heal:
+        return
+    var saved: Variant = _read_json(prefs_store_path) if FileAccess.file_exists(prefs_store_path) else {}
+    if not saved is Dictionary:
+        saved = {}
+    var defaults := {}
+    if not saved.get("Python") is String:
+        defaults.Python = detect_python_executable()
+    if not saved.get("Selection") is String or not saved.get("Raw directory") is String:
+        var readme := parse_readme_paths(project_root)
+        defaults.Selection = readme.get("selection", "")
+        defaults["Raw directory"] = readme.get("raw_dir", "")
+    for key in _paths:
+        _paths[key].text = saved[key] if saved.get(key) is String else defaults.get(key, "")
+    _heal.button_pressed = saved["Heal floor"] if saved.get("Heal floor") is bool else true
+    _loaded_prefs = _panel_values()
 
 
 func _read_records() -> Variant:
@@ -64,6 +222,8 @@ func _load_manifest(filename: String) -> bool:
 
 
 func refresh(root: String = "res://") -> void:
+    var previous_root := project_root
+    var previous_room := room_id
     project_root = root
     _blocked_report = false
     _manifest = {}
@@ -91,6 +251,8 @@ func refresh(root: String = "res://") -> void:
     var reference: String = fields.get("metadata/playlatch_reference", active_mesh)
     _reference_glb = root.path_join("generated").path_join(reference) if reference != "" else ""
     room_id = fields.get("metadata/playlatch_room", "")
+    if _heal and (_loaded_prefs.is_empty() or previous_root != root or previous_room != room_id):
+        load_prefs()
     manifest_name = fields.get("manifest_name", "")
     repair_store_path = fields.get("repair_store_path", "")
     if repair_store_path.is_empty():
@@ -318,7 +480,6 @@ func _ready() -> void:
     _path_field(grid, "Selection", "*.json", FileDialog.FILE_MODE_OPEN_FILE)
     _path_field(grid, "Raw directory", "", FileDialog.FILE_MODE_OPEN_DIR)
     _path_field(grid, "Python", "", FileDialog.FILE_MODE_OPEN_FILE)
-    _paths.Python.text = "python3"
     _button(self, "Revise from GLB...", _revise_clicked)
     var upgrade := GridContainer.new()
     upgrade.columns = 7
@@ -328,17 +489,18 @@ func _ready() -> void:
     var part := LineEdit.new()
     part.placeholder_text = "All physical parts"
     upgrade.add_child(part)
-    var heal := CheckBox.new()
-    heal.text = "Heal floor"
-    heal.button_pressed = true
-    upgrade.add_child(heal)
+    _paths["Part"] = part
+    _heal = CheckBox.new()
+    _heal.text = "Heal floor"
+    upgrade.add_child(_heal)
     _button(upgrade, "Upgrade & Publish", func():
+        save_prefs()
         for key in ["Python", "Selection", "Raw directory"]:
             if _paths[key].text.strip_edges().is_empty():
                 _upgrade_error("Choose a path for %s." % key)
                 return
         run_upgrade_and_revise(_paths.Python.text, _paths.Selection.text, _paths["Raw directory"].text,
-            part.text.strip_edges(), _paths["Candidate GLB"].text.strip_edges(), heal.button_pressed))
+            part.text.strip_edges(), _paths["Candidate GLB"].text.strip_edges(), _heal.button_pressed))
     refresh(project_root)
 
 
@@ -365,6 +527,7 @@ func _path_field(grid: GridContainer, caption: String, filter: String, mode: Fil
 
 
 func _revise_clicked() -> void:
+    save_prefs()
     for key in ["Python", "v2.glb", "Selection", "Raw directory"]:
         if _paths[key].text.strip_edges().is_empty():
             _message = "Choose a path for %s." % key
@@ -433,4 +596,6 @@ func _set_style(index: int) -> void:
 
 
 func _exit_tree() -> void:
+    if is_instance_valid(_heal) and not _loaded_prefs.is_empty() and _panel_values() != _loaded_prefs:
+        save_prefs()
     _clear_preview()

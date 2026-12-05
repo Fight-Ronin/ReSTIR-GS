@@ -3,12 +3,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +45,47 @@ class HelperTests(unittest.TestCase):
     def test_reference_precedes_mesh(self):
         self.layout.write_text(self.resources + 'metadata/playlatch_reference = "room-reference.glb"\n')
         self.assertEqual(self.addon.find_installed_room_glb(self.room), self.reference)
+
+    def test_detect_python_bin(self):
+        active = self.room / "active env/bin/python"
+        repair = self.room / "playlatch-repair-venv/bin/python"
+        for path in (active, repair):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        with patch.dict(os.environ, VIRTUAL_ENV=str(active.parents[1]), TMPDIR=str(self.room)):
+            self.assertEqual(self.addon.detect_python_bin(), str(active))
+            active.unlink()
+            self.assertEqual(self.addon.detect_python_bin(), str(repair))
+            repair.unlink()
+            with patch.object(Path, "is_file", return_value=False), patch.object(shutil, "which") as which:
+                which.return_value = "/custom/bin/python3"
+                self.assertEqual(self.addon.detect_python_bin(), which.return_value)
+                which.assert_called_once_with("python3")
+                which.return_value = None
+                self.assertEqual(self.addon.detect_python_bin(), "python3")
+
+    def test_detect_room_defaults(self):
+        room = self.room / "exported room"
+        room.mkdir()
+        raw = self.room / "raw capture.zip"
+        selection = self.room / "artist's marks.json"
+        raw.touch()
+        selection.touch()
+        readme = room / "README.md"
+        for capture in ("arkit", "tum", "polycam", "auto"):
+            with self.subTest(capture=capture):
+                args = ["python", "-m", "playlatch", "export-room", "frozen", raw.name,
+                        str(room), "--selection", str(selection)]
+                if capture != "auto":
+                    args.extend(["--format", capture])
+                readme.write_text("python -m playlatch export-room x wrong z\n```sh\n" + shlex.join(args) + "\n```\n")
+                self.assertEqual(self.addon.detect_room_defaults(room), dict(
+                    raw_dir=str(raw), selection_path=str(selection), capture_format=capture,
+                    python_bin=self.addon.detect_python_bin()))
+        raw.unlink()
+        selection.unlink()
+        self.assertEqual(self.addon.detect_room_defaults(room),
+                         dict(python_bin=self.addon.detect_python_bin(), capture_format="auto"))
 
     def test_fallback_to_mesh_resource(self):
         self.layout.write_text(self.resources)
@@ -99,6 +141,30 @@ def blender_session(mode, room, python):
         scene = bpy.context.scene
         settings = scene.playlatch
         settings.room_dir = str(room)
+        if mode == "autofill":
+            expected = (str(SELECTION), str(TRIAL / "raw"), str(Path(os.environ["VIRTUAL_ENV"]) / "bin/python"), "arkit")
+            keys = ("selection_path", "raw_dir", "python_bin", "capture_format")
+
+            def values():
+                return tuple(getattr(settings, key) for key in keys)
+
+            assert bpy.ops.playlatch.import_room_glb() == {"FINISHED"}
+            imported = settings.last_status
+            assert values() == expected, values()
+            for key in keys:
+                settings.property_unset(key)
+            assert bpy.ops.playlatch.autofill_paths() == {"FINISHED"}
+            assert settings.last_status == "Populated 4 fields", settings.last_status
+            assert values() == expected, values()
+            overrides = ("my selection.json", "/my raw", "/my env/bin/python", "tum")
+            for key, value in zip(keys, overrides):
+                setattr(settings, key, value)
+            assert bpy.ops.playlatch.import_room_glb() == {"FINISHED"}
+            assert values() == overrides, values()
+            assert bpy.ops.playlatch.autofill_paths() == {"FINISHED"}
+            assert values() == overrides, values()
+            print("PLAYLATCH_RESULT " + json.dumps([imported, settings.last_status]))
+            return
         settings.selection_path = str(SELECTION)
         settings.raw_dir = str(TRIAL / "raw")
         settings.python_bin = python
@@ -211,6 +277,21 @@ class BlenderRoomTests(unittest.TestCase):
         mesh, = [n for n in manifest["nodes"] if n["index"] == target]
         self.assertEqual((mesh["name"], mesh["part_id"]), ("EditedTable", "DiningTabletop"))
         return mesh["faces"]
+
+    def test_autofill_and_preserve_overrides(self):
+        self.assertIn("Blender 5.3.0", self.run_tool([self.blender, "--version"]))
+        # ARKit exports omit the optional --format by default. Exercise its explicit form.
+        readme = self.room / "README.md"
+        command, fence = readme.read_text().rstrip().rsplit("\n", 1)
+        self.assertEqual(fence, "```")
+        readme.write_text(command + " --format arkit\n```\n")
+        venv = self.folder / "active env"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin/python").symlink_to(sys.executable)
+        self.env["VIRTUAL_ENV"] = str(venv)
+        imported, status = self.blender_status("autofill")
+        self.assertIn("3 meshes, 3 part_id tags", imported)
+        self.assertEqual(status, "Populated 0 fields")
 
     def test_round_trip(self):
         from playlatch.adapters import arkitscenes
