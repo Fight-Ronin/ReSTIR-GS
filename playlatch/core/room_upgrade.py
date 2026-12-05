@@ -701,6 +701,88 @@ def _triangles_to_gltf_buffers(tris_capture, rgb_u8, capture_to_gltf, pivot_gltf
     return pos, norm, col, idx, pivot_gltf
 
 
+def _carve_shell_leftovers(out_doc, out_binary, shell_node, upgraded_3d_tris, capture_to_gltf):
+    """Remove occluded back-shell fragments of upgraded 3D parts left inside RoomShell.
+
+    Preserves all floor triangles, all neighboring geometry, and all existing vertex/UV/material
+    buffers on RoomShell by filtering only primitive triangle indices.
+    """
+    if not upgraded_3d_tris or shell_node is None:
+        return 0
+    basis = _up_basis(capture_to_gltf)
+    tf = np.asarray(capture_to_gltf, float)
+    inv_tf = np.linalg.inv(tf)
+
+    # Precompute KD-trees and local Z bounds for each upgraded 3D candidate.
+    carvers = []
+    for cand_tris in upgraded_3d_tris:
+        pts_cap = cand_tris.reshape(-1, 3)
+        centers_cap = cand_tris.mean(axis=1)
+        mids_cap = 0.5 * (cand_tris + np.roll(cand_tris, -1, axis=1)).reshape(-1, 3)
+        samples = np.vstack((pts_cap, centers_cap, mids_cap))
+        loc = _to_local(pts_cap, basis)
+        z_bot = float(np.percentile(loc[:, 2], 1))
+        z_top = float(loc[:, 2].max())
+        xy_lo = loc[:, :2].min(axis=0) - 0.14
+        xy_hi = loc[:, :2].max(axis=0) + 0.14
+        carvers.append((cKDTree(samples), z_bot, z_top, xy_lo, xy_hi))
+
+    shell_mesh_idx = out_doc["nodes"][shell_node.index]["mesh"]
+    # Compute RoomShell's world transform in glTF space.
+    world_mats = {}
+
+    def _walk(idx, parent):
+        w = parent @ _transform(out_doc["nodes"][idx])
+        world_mats[idx] = w
+        for ch in out_doc["nodes"][idx].get("children", []):
+            _walk(ch, w)
+
+    for root in out_doc["scenes"][out_doc.get("scene", 0)].get("nodes", []):
+        _walk(root, np.eye(4))
+    shell_to_cap = inv_tf @ world_mats[shell_node.index]
+
+    carved_total = 0
+    for prim in out_doc["meshes"][shell_mesh_idx]["primitives"]:
+        mode = prim.get("mode", 4)
+        if mode != 4 or "POSITION" not in prim.get("attributes", {}):
+            continue
+        pos_local = _candidate_array(out_doc, out_binary, prim["attributes"]["POSITION"])
+        pos_cap = pos_local @ shell_to_cap[:3, :3].T + shell_to_cap[:3, 3]
+        if "indices" in prim:
+            faces = _candidate_array(out_doc, out_binary, prim["indices"]).ravel().astype(np.int64).reshape(-1, 3)
+        else:
+            faces = np.arange(len(pos_cap), dtype=np.int64).reshape(-1, 3)
+        if not len(faces):
+            continue
+        tris_cap = pos_cap[faces]
+        cent_cap = tris_cap.mean(axis=1)
+        cent_loc = _to_local(cent_cap, basis)
+        fn_cap = np.cross(tris_cap[:, 1] - tris_cap[:, 0], tris_cap[:, 2] - tris_cap[:, 0])
+        fn_cap /= np.maximum(np.linalg.norm(fn_cap, axis=1, keepdims=True), 1e-20)
+        fn_z = np.abs(fn_cap @ basis[2])
+
+        drop = np.zeros(len(faces), bool)
+        for tree, z_bot, z_top, xy_lo, xy_hi in carvers:
+            cand_mask = (
+                (cent_loc[:, 2] > z_bot + 0.035)
+                & (cent_loc[:, 2] < z_top + 0.08)
+                & (cent_loc[:, 0] >= xy_lo[0]) & (cent_loc[:, 0] <= xy_hi[0])
+                & (cent_loc[:, 1] >= xy_lo[1]) & (cent_loc[:, 1] <= xy_hi[1])
+                & ~((cent_loc[:, 2] <= z_bot + 0.06) & (fn_z >= 0.80))
+            )
+            ids = np.flatnonzero(cand_mask)
+            if not len(ids):
+                continue
+            dists, _ = tree.query(cent_cap[ids])
+            drop[ids[dists <= 0.14]] = True
+        n_drop = int(drop.sum())
+        if n_drop and n_drop < len(faces):
+            kept = faces[~drop].ravel().astype("<u4")
+            prim["indices"] = append_array(out_doc, out_binary, kept, "SCALAR", 5125, 34963)
+            carved_total += n_drop
+    return carved_total
+
+
 def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
     """Build a small flat floor patch directly beneath a floor-standing upgraded part."""
     basis = _up_basis(capture_to_gltf)
@@ -709,10 +791,29 @@ def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
     xy = up_local[:, :2]
     obb_center, obb_w, obb_h, ax_x, ax_y = _fit_obb_2d(xy)
 
+    # Check whether RoomShell already has continuous floor geometry across the footprint
+    # (e.g. from convex envelope sealing); if so, tuck the safety backstop 15 mm beneath it
+    # so existing high-res textured carpet/floor shows cleanly without Z-fighting.
+    top_offset = 0.002
+    if shell_node is not None and len(shell_node.triangles):
+        sh_cent = _to_local(shell_node.triangles.mean(axis=1), basis)
+        near_fl = sh_cent[np.abs(sh_cent[:, 2] - z_floor) <= 0.05]
+        if len(near_fl) >= 16:
+            rel = near_fl[:, :2] - obb_center
+            u = rel @ ax_x
+            v = rel @ ax_y
+            hw, hh = 0.5 * obb_w, 0.5 * obb_h
+            in_fp = (np.abs(u) <= hw) & (np.abs(v) <= hh)
+            if int(in_fp.sum()) >= 12:
+                gu = np.clip(((u[in_fp] + hw) / max(obb_w, 1e-6) * 4).astype(int), 0, 3)
+                gv = np.clip(((v[in_fp] + hh) / max(obb_h, 1e-6) * 4).astype(int), 0, 3)
+                if len(set(zip(gu.tolist(), gv.tolist()))) >= 12:
+                    top_offset = 0.015
+
     # Expand footprint slightly by 6 cm to seal scan seams around pedestal/legs.
     patch_local = _make_box_local(
         obb_center, obb_w + 0.12, obb_h + 0.12, ax_x, ax_y,
-        z_floor - 0.015, z_floor - 0.002,
+        z_floor - 0.025, z_floor - top_offset,
     )
     # Keep only the top two upward-facing triangles so it adds 2 clean walkable faces
     top_tris = patch_local[2:4]
@@ -1262,6 +1363,7 @@ def upgrade_room(
 
     part_reports = []
     upgraded_names = set()
+    upgraded_3d_tris = []
     floor_patches_tris = []
     floor_colors = []
 
@@ -1330,6 +1432,8 @@ def upgrade_room(
             out_doc["nodes"][node_idx].pop("rotation", None)
             out_doc["nodes"][node_idx].pop("scale", None)
             upgraded_names.add(name)
+            if winner_cand.is_completed_3d:
+                upgraded_3d_tris.append(winner_cand.triangles)
             if heal_floor and winner_cand.is_floor_standing and shell_node is not None:
                 patch = _heal_floor_under_part(shell_node, winner_cand.triangles, transform)
                 floor_patches_tris.append(patch)
@@ -1344,6 +1448,10 @@ def upgrade_room(
             observing_views=[round(float(t), 3) for t, _ in obs_views],
             candidates=[e for e, _ in scored],
         ))
+
+    carved_shell_faces = _carve_shell_leftovers(
+        out_doc, out_binary, shell_node, upgraded_3d_tris, transform
+    )
 
     healed_floor_faces = 0
     if floor_patches_tris and shell_node is not None:
@@ -1372,6 +1480,7 @@ def upgrade_room(
         v2_glb=str(output_glb),
         v2_sha256=digest(output_glb),
         upgraded_parts=sorted(upgraded_names),
+        carved_shell_faces=carved_shell_faces,
         healed_floor_faces=healed_floor_faces,
         elapsed_s=round(perf_counter() - t0, 3),
         parts=part_reports,

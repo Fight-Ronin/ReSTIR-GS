@@ -6,7 +6,7 @@ from time import perf_counter
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, label as cc_label
 
 from .glb import append_array, append_bytes, load_glb, save_glb, srgb_to_linear
 from .visibility import depth_buffer
@@ -322,27 +322,37 @@ def _solve_view_exposures(views_data, pos, normal, two_sided, *, max_samples=409
 
 
 def _inpaint_unbaked_atlas(atlas, valid_mask, baked_mask, *, iterations=40):
-    """Smoothly diffuse baked texels across unbaked interior regions inside valid charts."""
+    """Smoothly diffuse baked texels across unbaked interior regions inside each valid UV chart."""
     missing = valid_mask & ~baked_mask
     if not missing.any() or not baked_mask.any():
         return atlas
-    # Initialize missing texels from nearest baked texel, then run anchored Jacobi relaxation.
-    nearest = distance_transform_edt(~baked_mask, return_distances=False, return_indices=True)
+    # Keep diffusion strictly inside each connected UV chart so dark shadows or legs on
+    # neighboring charts never bleed across gutters; unphotographed charts use the part median.
+    chart_ids, _ = cc_label(valid_mask)
+    baked_charts = np.unique(chart_ids[baked_mask])
+    in_baked_chart = np.isin(chart_ids, baked_charts)
     work = atlas.astype(np.float32, copy=True)
-    work[missing] = atlas[tuple(nearest)][missing]
-    m_y, m_x = np.nonzero(missing)
-    h, w = atlas.shape[:2]
-    y0, y1 = np.maximum(m_y - 1, 0), np.minimum(m_y + 1, h - 1)
-    x0, x1 = np.maximum(m_x - 1, 0), np.minimum(m_x + 1, w - 1)
-    v_up = valid_mask[y0, m_x].astype(np.float32)[:, None]
-    v_dn = valid_mask[y1, m_x].astype(np.float32)[:, None]
-    v_lt = valid_mask[m_y, x0].astype(np.float32)[:, None]
-    v_rt = valid_mask[m_y, x1].astype(np.float32)[:, None]
-    denom = np.maximum(v_up + v_dn + v_lt + v_rt, 1.0)
-    for _ in range(iterations):
-        avg = (v_up * work[y0, m_x] + v_dn * work[y1, m_x]
-               + v_lt * work[m_y, x0] + v_rt * work[m_y, x1]) / denom
-        work[m_y, m_x] = avg
+    global_med = np.median(atlas[baked_mask], axis=0).astype(np.float32)
+    unseen_chart_missing = missing & ~in_baked_chart
+    if unseen_chart_missing.any():
+        work[unseen_chart_missing] = global_med
+    diff_missing = missing & in_baked_chart
+    if diff_missing.any():
+        work[diff_missing] = global_med
+        m_y, m_x = np.nonzero(diff_missing)
+        h, w = atlas.shape[:2]
+        y0, y1 = np.maximum(m_y - 1, 0), np.minimum(m_y + 1, h - 1)
+        x0, x1 = np.maximum(m_x - 1, 0), np.minimum(m_x + 1, w - 1)
+        c_self = chart_ids[m_y, m_x]
+        v_up = (chart_ids[y0, m_x] == c_self).astype(np.float32)[:, None]
+        v_dn = (chart_ids[y1, m_x] == c_self).astype(np.float32)[:, None]
+        v_lt = (chart_ids[m_y, x0] == c_self).astype(np.float32)[:, None]
+        v_rt = (chart_ids[m_y, x1] == c_self).astype(np.float32)[:, None]
+        denom = np.maximum(v_up + v_dn + v_lt + v_rt, 1.0)
+        for _ in range(iterations):
+            avg = (v_up * work[y0, m_x] + v_dn * work[y1, m_x]
+                   + v_lt * work[m_y, x0] + v_rt * work[m_y, x1]) / denom
+            work[m_y, m_x] = avg
     out = atlas.copy()
     out[missing] = np.rint(np.clip(work[missing], 0.0, 255.0)).astype(np.uint8)
     return out

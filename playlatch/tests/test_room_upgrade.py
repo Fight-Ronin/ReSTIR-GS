@@ -715,6 +715,25 @@ class RoomUpgradeTests(unittest.TestCase):
         self.assertNotIn("baseColorTexture", mats[vc_idx]["pbrMetallicRoughness"])
         self.assertEqual(sum(1 for m in mats if m.get("name") == "PlayLatchVertexColor"), 1)
 
+    def test_carve_shell_leftovers_removes_back_shell_and_preserves_floor(self):
+        source, selection, tf, _, table = self.canonical_table_fixture()
+        # Simulate an occluded back-shell fragment of the old table leg stuck inside RoomShell,
+        # plus a distant wall that must NOT be carved.
+        x, y = np.eye(2)
+        leftover_leg = room_upgrade._make_box_local(np.array([1.6 + 0.77, 0.7 + 0.31]), 0.08, 0.08, x, y, -0.60, -0.10)
+        far_wall = room_upgrade._make_box_local(np.array([4.5, 0.7]), 0.10, 2.0, x, y, -0.75, 1.5)
+        shell_tris = np.concatenate([self.floor_tris, leftover_leg, far_wall])
+        slab = room_upgrade._make_box_local(np.array([1.6, 0.7]), 1.8, 0.9, x, y, -0.04, 0.0)
+        v1 = _write_v1_glb(self.work / "v1_leftover.glb", shell_tris, "Table", slab, tf)
+
+        v2 = self.work / "v2_carved.glb"
+        report = room_upgrade.upgrade_room(v1, selection, source, v2, heal_floor=False)
+        self.assertEqual(report["upgraded_parts"], ["Table"])
+        # All 12 leftover back-leg triangles carved out; floor + far wall triangles preserved!
+        self.assertEqual(report["carved_shell_faces"], len(leftover_leg))
+        out_nodes = mesh_nodes(*load_glb(v2), tf)
+        self.assertEqual(len(out_nodes[0].triangles), len(self.floor_tris) + len(far_wall))
+
 
 class CapturedPbrUpgradeTests(unittest.TestCase):
     def test_textured_revision_in_godot(self):

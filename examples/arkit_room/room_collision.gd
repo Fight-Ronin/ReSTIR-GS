@@ -7,6 +7,14 @@ func _ready() -> void:
         extras.merge(part.get_meta("extras", {}), true)
         var part_id: String = extras.get("part_id", part.name)
         part.set_meta("part_id", part_id)
+        if part.mesh:
+            for surf in range(part.mesh.get_surface_count()):
+                if (part.mesh.surface_get_format(surf) & Mesh.ARRAY_FORMAT_COLOR) != 0:
+                    var mat := part.get_active_material(surf)
+                    if mat is BaseMaterial3D and mat.albedo_texture == null and not mat.vertex_color_use_as_albedo:
+                        var copy := mat.duplicate() as BaseMaterial3D
+                        copy.vertex_color_use_as_albedo = true
+                        part.set_surface_override_material(surf, copy)
         if extras.get("visual_only", false):
             part.set_meta("playlatch_visual_only", true)
             continue
