@@ -114,7 +114,7 @@ python -m playlatch export-room "$work/frozen" "$work/capture" "$work/room" \
 python -m playlatch open-room "$work/room"
 ```
 
-`ingest-video` selects the sharpest frame per time bucket to drop motion blur, recovers distortion-free pinhole poses via `pycolmap`, levels camera-up to `+Z`, scales to `--room-height-m` (or an explicit `--scale-meters`), and computes left-right + multi-view consistency checked stereo depth PNGs (or accepts precomputed 16-bit millimetre maps via `--depth-dir`).
+`ingest-video` selects the sharpest frame per time bucket to drop motion blur, recovers distortion-free pinhole poses via `pycolmap`, levels camera-up to `+Z`, and scales to `--room-height-m` (or an explicit `--scale-meters`). With `onnxruntime` and the cached Depth Anything V2 Small ONNX model (`--depth-backend auto|mono-sfm`, or `--mono-model PATH`), it aligns dense per-frame relative inverse depth to the SfM sparse 3D points with multi-view contradiction filtering; otherwise it falls back cleanly to CPU stereo (`--depth-backend stereo`) or accepts precomputed 16-bit millimetre maps via `--depth-dir`.
 
 ## Upgrade scanned parts to low-poly
 

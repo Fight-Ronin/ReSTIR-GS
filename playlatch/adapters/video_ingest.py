@@ -1,16 +1,25 @@
 """Recover a Z-up, pinhole RGB-D capture from overlapping phone images on CPU."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import ssl
+import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from urllib.request import urlopen
 
 import cv2
 import numpy as np
 import pycolmap
 from scipy.spatial.transform import Rotation
+
+
+MONO_MODEL_URL = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+MONO_MODEL_SHA256 = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+MONO_MODEL_CACHE = Path.home() / ".cache/playlatch/depth_anything_v2_vits.onnx"
 
 
 @dataclass
@@ -341,6 +350,16 @@ def _external_maps(directory, views):
         yield image
 
 
+def _neighbor_samples(xyz, view, other, k, depth, min_z):
+    relative = np.linalg.inv(other.pose) @ view.pose
+    projected = xyz @ relative[:3, :3].T + relative[:3, 3]
+    uvw = projected @ k.T
+    uv = np.rint(uvw[:, :2] / np.maximum(uvw[:, 2:3], 1e-8))
+    inside = (projected[:, 2] > min_z) & ((uv >= 0) & (uv < depth.shape[1::-1])).all(axis=1)
+    u, v = uv[inside].astype(int).T
+    return inside, projected[inside, 2], depth[v, u]
+
+
 def _stereo_maps(views, visible_xyz, capture):
     grays = []
     neighbors = []
@@ -370,29 +389,159 @@ def _stereo_maps(views, visible_xyz, capture):
         xyz = (pixels @ np.linalg.inv(intrinsics[i]).T) * depth[y, x, None]
         support = np.zeros(len(x), dtype=int)
         for j in neighbors[i]:
-            relative = np.linalg.inv(views[j].pose) @ view.pose
-            other = xyz @ relative[:3, :3].T + relative[:3, 3]
-            uvw = other @ intrinsics[j].T
-            uv = np.rint(uvw[:, :2] / np.maximum(uvw[:, 2:3], 1e-8)).astype(int)
-            inside = (other[:, 2] > 0) & ((uv >= 0) & (uv < maps[j].shape[1::-1])).all(axis=1)
-            u, v = uv[inside].T
-            z = other[inside, 2]
-            support[inside] += abs(maps[j][v, u] - z) <= np.maximum(.01, .015*z)
+            inside, z, measured = _neighbor_samples(xyz, view, views[j], intrinsics[j], maps[j], 0.)
+            support[inside] += abs(measured - z) <= np.maximum(.01, .015*z)
         supported = support >= min(2, len(neighbors[i]))
         confirmed = np.zeros_like(depth)
         confirmed[y[supported], x[supported]] = depth[y[supported], x[supported]]
         yield np.rint(confirmed * 1000).clip(0, 65535).astype(np.uint16)
 
 
-def estimate_depth_maps(views, points, capture, depth_dir=None):
+def _download_mono_model():
+    cache = MONO_MODEL_CACHE
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cafile = "/etc/ssl/cert.pem" if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file() else None
+    context = ssl.create_default_context(cafile=cafile)
+    with TemporaryDirectory(dir=cache.parent) as tmp:
+        path = Path(tmp) / "model.onnx"
+        with urlopen(MONO_MODEL_URL, context=context, timeout=60) as response, path.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        with path.open("rb") as model:
+            if hashlib.file_digest(model, "sha256").hexdigest() != MONO_MODEL_SHA256:
+                raise ValueError("Depth Anything V2 download failed SHA-256 verification")
+        path.replace(cache)
+
+
+def _mono_session(mono_model, required):
+    model_path = Path(mono_model).expanduser() if mono_model is not None else MONO_MODEL_CACHE
+    cached = model_path.is_file()
+    if not required and not cached:
+        return None
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:
+        if required:
+            raise RuntimeError("mono-sfm requires onnxruntime: pip install onnxruntime") from exc
+        return None
+    if not cached:
+        if mono_model is not None:
+            raise FileNotFoundError(f"Monocular depth model does not exist: {model_path}")
+        _download_mono_model()
+    return ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+
+
+def _predict_mono_inv_depth(session, rgb):
+    h, w = rgb.shape[:2]
+    scale = 518 / max(h, w)
+    nh, nw = (max(14, round(n * scale / 14) * 14) for n in (h, w))
+    image = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255
+    image -= np.float32([.485, .456, .406])
+    image /= np.float32([.229, .224, .225])
+    tensor = np.ascontiguousarray(image.transpose(2, 0, 1)[None])
+    prediction = session.run(None, {session.get_inputs()[0].name: tensor})[0][0]
+    return cv2.resize(prediction, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def align_mono_inv_depth(pred, sparse_uv, sparse_z, *, min_points=8):
+    """Fit metric inverse Z to relative inverse depth at sparse image observations."""
+    uv = np.rint(np.asarray(sparse_uv).reshape(-1, 2))
+    sparse_z = np.asarray(sparse_z, dtype=float)
+    valid = np.isfinite(sparse_z) & (sparse_z > .1) & ((uv >= 0) & (uv < pred.shape[::-1])).all(axis=1)
+    u, v = uv[valid].astype(int).T
+    d = pred[v, u].astype(np.float64)
+    finite = np.isfinite(d)
+    d, y = d[finite], 1. / sparse_z[valid][finite]
+    if len(d) < min_points or np.ptp(y) == 0:
+        return None
+
+    # A bounded Theil-Sen seed keeps high-leverage bad tracks out of the fit.
+    sample = np.random.default_rng(0).choice(len(d), min(128, len(d)), replace=False)
+    left, right = np.triu_indices(len(sample), 1)
+    i, j = sample[left], sample[right]
+    different = d[i] != d[j]
+    i, j = i[different], j[different]
+    if not len(i):
+        return None
+    a = np.median((y[i] - y[j]) / (d[i] - d[j]))
+    b = np.median(y - a*d)
+    design = np.column_stack((d, np.ones_like(d)))
+    for _ in range(8):
+        fitted = a*d + b
+        # |1/fitted - 1/y| / (1/y) <= 25%, written without division.
+        inliers = (fitted > 0) & (abs(y - fitted) <= .25 * fitted)
+        if inliers.sum() < 8:
+            return None
+        residual = (y - fitted)[inliers]
+        cutoff = max(1e-10, 1.345 * 1.4826 * np.median(abs(residual - np.median(residual))))
+        weights = np.sqrt(np.minimum(1., cutoff / np.maximum(abs(residual), 1e-12)))
+        (a, b), _, rank, _ = np.linalg.lstsq(design[inliers] * weights[:, None], y[inliers] * weights, rcond=None)
+        if rank < 2 or a <= 0:
+            return None
+    fitted = a*d + b
+    return a, b, float(np.mean((fitted > 0) & (abs(y - fitted) <= .25 * fitted)))
+
+
+def _consistent_mono_maps(views, maps):
+    for i, (view, depth) in enumerate(zip(views, maps)):
+        candidates = []
+        for j, other in enumerate(views):
+            cosine = view.pose[:3, 2] @ other.pose[:3, 2]
+            if cosine >= .5 and np.any(view.pose[:3, 3] != other.pose[:3, 3]):
+                candidates.append((-cosine, j))
+        y, x = np.nonzero(depth)
+        pixels = np.column_stack((x, y, np.ones_like(x)))
+        xyz = (pixels @ np.linalg.inv(view.k).T) * depth[y, x, None]
+        observed = np.zeros(len(x), dtype=bool)
+        supported = np.zeros_like(observed)
+        for _, j in sorted(candidates)[:3]:
+            inside, z, measured = _neighbor_samples(xyz, view, views[j], views[j].k, maps[j], .2)
+            observed[inside] |= measured > 0
+            supported[inside] |= (measured > 0) & (abs(measured - z) <= np.maximum(.10, .15 * z))
+        mm = np.rint(depth * 1000).clip(0, 65535).astype(np.uint16)
+        discard = observed & ~supported
+        mm[y[discard], x[discard]] = 0
+        yield mm
+
+
+def _mono_maps(views, visible_xyz, capture, session):
+    predictions, fits = [], []
+    for view, xyz in zip(views, visible_xyz):
+        bgr = cv2.imread(str(capture / "images" / view.frame.name))
+        pred = _predict_mono_inv_depth(session, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        uv = (xyz @ view.k.T)[:, :2] / xyz[:, 2:3]
+        fit = align_mono_inv_depth(pred, uv, xyz[:, 2], min_points=12)
+        predictions.append(pred)
+        fits.append(fit)
+    good = [fit[:2] for fit in fits if fit is not None]
+    # No successful fit means there is no evidence of metric depth in this capture.
+    fallback = np.median(good, axis=0) if good else (0., 0.)
+    for i, (pred, fit) in enumerate(zip(predictions, fits)):
+        a, b = fallback if fit is None else fit[:2]
+        inv_z = np.float32(a) * pred + np.float32(b)
+        predictions[i] = np.where((inv_z > 1/12.) & (inv_z < 1/.2), 1. / np.maximum(inv_z, 1e-6), 0.)
+    yield from _consistent_mono_maps(views, predictions)
+
+
+def estimate_depth_maps(views, points, capture, depth_dir=None, depth_backend="auto", mono_model=None):
     """Write depth in millimetres and assess coverage and agreement on SfM tracks."""
     (capture / "depth").mkdir()
     visible_xyz = []
     for view in views:
         xyz = (points[view.observed] - view.pose[:3, 3]) @ view.pose[:3, :3]
         visible_xyz.append(xyz[xyz[:, 2] > 0])
-    maps = (_stereo_maps(views, visible_xyz, capture) if depth_dir is None else
-            _external_maps(Path(depth_dir), views))
+    if depth_dir is not None:
+        backend = "external"
+        maps = _external_maps(Path(depth_dir), views)
+    else:
+        if depth_backend not in {"auto", "mono-sfm", "stereo"}:
+            raise ValueError(f"Unknown depth backend: {depth_backend}")
+        session = None if depth_backend == "stereo" else _mono_session(mono_model, required=depth_backend == "mono-sfm")
+        if session is None:
+            backend = "stereo"
+            maps = _stereo_maps(views, visible_xyz, capture)
+        else:
+            backend = "mono-sfm"
+            maps = _mono_maps(views, visible_xyz, capture, session)
     coverage, errors = [], []
     for view, xyz, mm in zip(views, visible_xyz, maps, strict=True):
         if mm.shape[1::-1] != view.size:
@@ -404,13 +553,14 @@ def estimate_depth_maps(views, points, capture, depth_dir=None):
         x, y = uv[inside].T
         dense = mm[y, x] * .001
         errors.extend(np.abs(dense - xyz[inside, 2])[dense > 0])
-    return dict(depth_frames=len(views), median_depth_coverage=float(np.median(coverage)),
+    return dict(depth_backend=backend, depth_frames=len(views), median_depth_coverage=float(np.median(coverage)),
                 sparse_dense_samples=len(errors),
                 sparse_dense_median_error_m=float(np.median(errors)) if errors else None)
 
 
 def ingest_video(input_path, output_dir, *, max_frames=48, max_edge=960, matcher="sequential",
-                 scale_meters=None, room_height_m=2.6, depth_dir=None, keep_sfm=False):
+                 scale_meters=None, room_height_m=2.6, depth_dir=None, keep_sfm=False,
+                 depth_backend="auto", mono_model=None):
     """Publish a complete capture into a new or empty directory."""
     started = perf_counter()
     for name, value in (("scale_meters", scale_meters), ("room_height_m", room_height_m)):
@@ -433,7 +583,7 @@ def ingest_video(input_path, output_dir, *, max_frames=48, max_edge=960, matcher
             sfm.rename(capture / "sfm")
         else:
             images.rename(capture / "images")
-        metrics = estimate_depth_maps(views, points, capture, depth_dir)
+        metrics = estimate_depth_maps(views, points, capture, depth_dir, depth_backend, mono_model)
         records = [dict(file_path=f"images/{v.frame.name}",
                         depth_file_path=f"depth/{Path(v.frame.name).stem}.png",
                         timestamp=v.frame.timestamp, fl_x=v.k[0, 0], fl_y=v.k[1, 1],

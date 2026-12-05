@@ -34,7 +34,8 @@ def ingest_video_cmd(args):
 
     result = ingest_video(args.input_path, args.output_dir, max_frames=args.max_frames,
                           max_edge=args.max_edge, matcher=args.matcher, scale_meters=args.scale_meters,
-                          room_height_m=args.room_height_m, depth_dir=args.depth_dir, keep_sfm=args.keep_sfm)
+                          room_height_m=args.room_height_m, depth_dir=args.depth_dir, keep_sfm=args.keep_sfm,
+                          depth_backend=args.depth_backend, mono_model=args.mono_model)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
@@ -152,6 +153,72 @@ def brief_part_cmd(args):
     return 0
 
 
+def _open_capture_source(adapter, raw_dir):
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    if hasattr(adapter, "PolycamSource"):
+        source = stack.enter_context(adapter.PolycamSource(raw_dir))
+    elif hasattr(adapter, "TUMSource"):
+        source = stack.enter_context(adapter.TUMSource(raw_dir))
+    elif hasattr(adapter, "CaptureReader") and hasattr(adapter, "ARKitScenesSource"):
+        reader = stack.enter_context(adapter.CaptureReader(raw_dir))
+        source = adapter.ARKitScenesSource(reader)
+    else:
+        stack.close()
+        raise ValueError(f"Adapter {adapter.__name__} does not expose a supported CaptureSource")
+    return stack, source
+
+
+def auto_select_cmd(args):
+    from playlatch.frontends.segment import auto_select_part
+
+    existing = None
+    if args.append and args.output_selection.is_file():
+        existing = json.loads(args.output_selection.read_text())
+    neg_pts = [tuple(pair) for pair in (args.neg_point or ())]
+    stack, source = _open_capture_source(args.adapter, args.raw_dir)
+    with stack:
+        res = auto_select_part(
+            args.frozen_dir, source, args.name, args.stamp,
+            point_xy=tuple(args.point) if args.point else None,
+            neg_points_xy=neg_pts,
+            box_xyxy=tuple(args.box) if args.box else None,
+            backend=args.backend,
+            model_id=args.model_id,
+            max_views=args.max_views,
+            output_dir=args.output_dir,
+            capture_id=args.capture_id,
+            existing_selection=existing,
+        )
+    args.output_selection.parent.mkdir(parents=True, exist_ok=True)
+    args.output_selection.write_text(json.dumps(res.selection, indent=2) + "\n")
+    out = dict(
+        selection=str(args.output_selection),
+        cutout_path=str(res.cutout_path) if res.cutout_path else None,
+        preview_path=str(res.preview_path) if res.preview_path else None,
+        stats=res.stats,
+    )
+    print(json.dumps(out, indent=2, allow_nan=False))
+    return 0
+
+
+def rebake_parts_cmd(args):
+    from playlatch.core.texture_bake import rebake_glb_parts
+
+    stack, source = _open_capture_source(args.adapter, args.raw_dir)
+    with stack:
+        stamps = list(source.registered_stamps())
+        result = rebake_glb_parts(
+            args.input_glb, args.output_glb, source, args.parts,
+            fit_stamps=stamps, texture_size=args.texture_size, max_views=args.max_views,
+            exposure_align=not args.no_exposure_align,
+            inpaint_unbaked=not args.no_inpaint,
+        )
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0
+
+
 def check_room(args):
     from playlatch.checks.check_route_room import verify
 
@@ -177,6 +244,9 @@ def main(argv=None):
     ingest.add_argument("--scale-meters", type=float, help="Metres per SfM unit, overriding the height estimate")
     ingest.add_argument("--room-height-m", type=float, default=2.6, help="Estimated vertical scene span in metres")
     ingest.add_argument("--depth-dir", type=Path, help="Aligned single-channel uint16 PNGs in millimetres")
+    ingest.add_argument("--depth-backend", choices=("auto", "mono-sfm", "stereo"), default="auto",
+                        help="Use local monocular depth when available, or select a backend explicitly")
+    ingest.add_argument("--mono-model", type=Path, help="Path to a Depth Anything V2 Small ONNX model")
     ingest.add_argument("--keep-sfm", action="store_true", help="Retain the COLMAP database, models and images")
     ingest.set_defaults(run=ingest_video_cmd)
 
@@ -274,7 +344,37 @@ def main(argv=None):
     brief.add_argument("--parts", nargs="+", metavar="NAME", help="Only brief these selected parts")
     brief.set_defaults(run=brief_part_cmd)
 
-    for command in (capture, assess, picker, room, transfer, revise, upgrade, brief):
+    auto_sel = commands.add_parser("auto-select", help="Auto-segment a part from 1 click or box with multi-view 3D voting")
+    auto_sel.add_argument("frozen_dir", type=Path)
+    auto_sel.add_argument("raw_dir", type=Path)
+    auto_sel.add_argument("output_selection", type=Path)
+    auto_sel.add_argument("--name", required=True, help="Part name in selection.json")
+    auto_sel.add_argument("--stamp", type=float, required=True, help="Seed frame timestamp (snapped to nearest fit_stamp)")
+    auto_sel.add_argument("--point", nargs=2, type=float, metavar=("X", "Y"), help="Positive 2D click pixel on seed frame")
+    auto_sel.add_argument("--neg-point", nargs=2, type=float, action="append", metavar=("X", "Y"),
+                          help="Optional negative 2D click pixel (repeatable)")
+    auto_sel.add_argument("--box", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"),
+                          help="Optional 2D bounding box prompt")
+    auto_sel.add_argument("--backend", choices=("auto", "sam2", "depth_region"), default="auto")
+    auto_sel.add_argument("--model-id", default="facebook/sam2.1-hiera-small", help="SAM2 model ID when using SAM2 backend")
+    auto_sel.add_argument("--max-views", type=int, default=8, help="Max observing views for 3D triangle voting")
+    auto_sel.add_argument("--output-dir", type=Path, help="Save RGBA Image-to-3D cutout and 3-panel preview PNG here")
+    auto_sel.add_argument("--capture-id", help="Override capture ID in selection.json")
+    auto_sel.add_argument("--append", action="store_true", help="Merge into existing output_selection if present")
+    auto_sel.set_defaults(run=auto_select_cmd)
+
+    rebake = commands.add_parser("rebake-parts", help="Project calibrated HD capture photos onto upgraded low-poly parts in a GLB")
+    rebake.add_argument("input_glb", type=Path)
+    rebake.add_argument("raw_dir", type=Path)
+    rebake.add_argument("output_glb", type=Path)
+    rebake.add_argument("--parts", nargs="+", required=True, metavar="NAME", help="Part node names to HD re-bake")
+    rebake.add_argument("--texture-size", type=int, default=1024, metavar="PIXELS")
+    rebake.add_argument("--max-views", type=int, default=64)
+    rebake.add_argument("--no-exposure-align", action="store_true", help="Disable per-view exposure alignment")
+    rebake.add_argument("--no-inpaint", action="store_true", help="Disable harmonic inpainting of unobserved backfaces")
+    rebake.set_defaults(run=rebake_parts_cmd)
+
+    for command in (capture, assess, picker, room, transfer, revise, upgrade, brief, auto_sel, rebake):
         command.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto",
                              help="Raw capture format (default: detect from input)")
 

@@ -1,6 +1,7 @@
 """CPU ingestion from encoded video through textured room export."""
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -112,6 +113,18 @@ class VideoIngestTests(unittest.TestCase):
                 np.testing.assert_allclose([f.timestamp for f in selected], (np.arange(8)*2 + [1,0]*4)/30)
 
     def test_video_to_textured_room(self):
+        self.check_video_to_textured_room("stereo")
+
+    def test_replica_mono_sfm_to_textured_room(self):
+        try:
+            import onnxruntime
+        except ImportError:
+            self.skipTest("requires ONNX Runtime")
+        if not ingest.MONO_MODEL_CACHE.is_file():
+            self.skipTest("requires cached Depth Anything V2 Small model")
+        self.check_video_to_textured_room("mono-sfm")
+
+    def check_video_to_textured_room(self, backend):
         replica = sorted(REPLICA.glob("*.jpg"))[:24]
         if len(replica) == 24:
             def frames():
@@ -120,6 +133,8 @@ class VideoIngestTests(unittest.TestCase):
                     yield cv2.resize(image, ingest._size(image.shape[1::-1], 640), interpolation=cv2.INTER_AREA)
             fixture = "Replica room0"
             images = frames()
+        elif backend == "mono-sfm":
+            self.skipTest("requires 24 Replica room0 RGB images")
         else:
             fixture = "synthetic room"
             images = synthetic_room(24)
@@ -127,13 +142,18 @@ class VideoIngestTests(unittest.TestCase):
         frozen, room = self.tmp / "frozen", self.tmp / "room"
         write_video(video, images, "mp4v")
         summary = json.loads(self.cli("ingest-video", video, capture, "--max-frames", 20, "--max-edge",
-                                      640, "--matcher", "exhaustive"))
-        print(f"{fixture} ingest: {json.dumps(summary)}", flush=True)
+                                      640, "--matcher", "exhaustive", "--depth-backend", backend))
+        print(f"{fixture} {backend} ingest: {json.dumps(summary)}", flush=True)
+        self.assertEqual(summary["depth_backend"], backend)
         self.assertEqual(summary["frames_extracted"], 20)
         registered = summary["frames_registered"]
         self.assertGreaterEqual(registered, 15)
         self.assertEqual(summary["depth_frames"], registered)
         self.assertGreater(summary["median_depth_coverage"], .10)
+        if backend == "mono-sfm":
+            self.assertGreaterEqual(registered, 18)
+            self.assertGreaterEqual(summary["median_depth_coverage"], .75)
+            self.assertLessEqual(summary["sparse_dense_median_error_m"], .10)
         self.assertGreater(summary["sparse_dense_samples"], 0)
         self.assertEqual(summary["scale_mode"], "room_height")
         self.assertFalse((capture / "sfm").exists())
@@ -180,7 +200,7 @@ class VideoIngestTests(unittest.TestCase):
         atlas = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(atlas.shape[:2], (512, 512))
         self.assertTrue((room / "room.tscn").is_file())
-        print(f"{fixture} freeze_s={freeze_s:.6f} export_s={export_s:.6f} faces={faces} "
+        print(f"{fixture} {backend} freeze_s={freeze_s:.6f} export_s={export_s:.6f} faces={faces} "
               f"glb_bytes={glb.stat().st_size} atlas_bytes={len(encoded)}", flush=True)
 
     def test_external_depth_photo_folder(self):
@@ -194,10 +214,13 @@ class VideoIngestTests(unittest.TestCase):
             depth[:, :40] = 0
             cv2.imwrite(str(depths / (stem + ".png")), depth)
         start = perf_counter()
-        with patch.object(ingest, "_pair_depth", side_effect=AssertionError("unexpected stereo")), redirect_stdout(StringIO()) as output:
+        with (patch.object(ingest, "_stereo_maps", side_effect=AssertionError("unexpected stereo")),
+              patch.object(ingest, "_mono_session", side_effect=AssertionError("unexpected mono")),
+              redirect_stdout(StringIO()) as output):
             main(["ingest-video", str(photos), str(out), "--depth-dir", str(depths), "--scale-meters",
                   "0.25", "--keep-sfm"])
         summary = json.loads(output.getvalue())
+        self.assertEqual(summary["depth_backend"], "external")
         print(f"external depth wall_s={perf_counter()-start:.6f} {json.dumps(summary)}", flush=True)
         self.assertEqual(summary["scale_applied"], .25)
         self.assertEqual(summary["scale_mode"], "explicit")
@@ -219,6 +242,70 @@ class VideoIngestTests(unittest.TestCase):
         self.assertAlmostEqual(np.linalg.norm(view.pose[:3, 3]), np.sqrt(29)*factor)
         fused = ingest._fuse(np.float32([[0, 1, 1, 1], [2, 1.08, 2, 1.06], [0, 3, 0, 1.02]]))
         np.testing.assert_allclose(fused, [2, 1.04, 0, 1.02])
+
+    def test_align_mono_inv_depth_robust_to_outliers(self):
+        rng = np.random.default_rng(509)
+        pred = rng.uniform(.1, 8., (20, 30))
+        v, u = np.indices(pred.shape)
+        uv = np.column_stack((u.ravel(), v.ravel()))
+        z = 1 / (.12 * pred.ravel() + .15)
+        z[::4] *= 5
+        a, b, ratio = ingest.align_mono_inv_depth(pred, uv, z)
+        np.testing.assert_allclose([a, b], [.12, .15], rtol=.01)
+        np.testing.assert_allclose(1 / (a * pred + b), 1 / (.12 * pred + .15), rtol=0, atol=1e-3)
+        self.assertAlmostEqual(ratio, .75)
+        self.assertIsNone(ingest.align_mono_inv_depth(pred, uv[:7], z[:7]))
+        self.assertIsNone(ingest.align_mono_inv_depth(np.ones_like(pred), uv, z))
+
+    def test_auto_falls_back_without_downloading(self):
+        keyframe = ingest.Keyframe("frame.jpg", "frame", 0., (3, 2))
+        view = ingest.CameraView(keyframe, keyframe.size, np.eye(3), np.eye(4), np.array([], int))
+        missing = self.tmp / "absent.onnx"
+        for i, override in enumerate((None, missing)):
+            capture = self.tmp / str(i)
+            capture.mkdir()
+            with (patch.object(ingest, "MONO_MODEL_CACHE", missing),
+                  patch.object(ingest, "urlopen", side_effect=AssertionError("unexpected download")),
+                  patch.object(ingest, "_stereo_maps", return_value=[np.zeros((2, 3), np.uint16)]) as stereo):
+                summary = ingest.estimate_depth_maps([view], np.empty((0, 3)), capture, mono_model=override)
+                self.assertEqual(summary["depth_backend"], "stereo")
+                stereo.assert_called_once()
+
+    def test_mono_contradiction_filter(self):
+        size = (4, 1)
+        poses = [np.eye(4) for _ in range(3)]
+        for i, pose in enumerate(poses):
+            pose[0, 3] = i * .01
+        views = [ingest.CameraView(None, size, np.eye(3), p, np.arange(0)) for p in poses]
+        maps = np.float32([[[2, 2, 2, 0]], [[0, 4, 4, 3]], [[0, 4, 2, 3]]])
+        # Unobserved, contradicted twice, supported once, and missing in the source.
+        mm = next(ingest._consistent_mono_maps(views, maps))
+        np.testing.assert_array_equal(mm, [[2000, 0, 2000, 0]])
+
+    def test_mono_model_resolution_and_download(self):
+        cache = self.tmp / "model.onnx"
+        runtime = Mock()
+        data = b"test model"
+        with (patch.object(ingest, "MONO_MODEL_CACHE", cache),
+              patch.dict(sys.modules, onnxruntime=runtime),
+              patch.object(ingest, "urlopen", side_effect=lambda *a, **kw: BytesIO(data)) as download):
+            with self.assertRaises(FileNotFoundError):
+                ingest._mono_session(self.tmp / "explicit.onnx", required=True)
+            download.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                ingest._mono_session(None, required=True)
+            self.assertEqual(list(self.tmp.iterdir()), [])
+            with patch.object(ingest, "MONO_MODEL_SHA256", hashlib.sha256(data).hexdigest()):
+                ingest._mono_session(None, required=True)
+            self.assertEqual(cache.read_bytes(), data)
+            runtime.InferenceSession.assert_called_once_with(str(cache), providers=["CPUExecutionProvider"])
+            download.reset_mock()
+            self.assertIs(ingest._mono_session(None, required=False), runtime.InferenceSession.return_value)
+            download.assert_not_called()
+        with patch.dict(sys.modules, onnxruntime=None):
+            self.assertIsNone(ingest._mono_session(cache, required=False))
+            with self.assertRaisesRegex(RuntimeError, "pip install onnxruntime"):
+                ingest._mono_session(cache, required=True)
 
     def test_axial_depth_for_signed_and_vertical_baselines(self):
         size = (256, 192)
