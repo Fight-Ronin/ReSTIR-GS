@@ -17,6 +17,17 @@ Open the exported `project.godot` in Godot 4.7.2, wait for the GLB import and pr
 | Free camera | F leaves the route. WASD moves, Q/E lowers or raises the camera, and holding the right mouse button turns it. F returns to the selected frame. |
 | Walk | P starts at the current view. WASD walks, gravity settles the capsule onto nearby geometry, and holding the right mouse button turns the view. P returns to the selected frame. |
 
+Press **1–4** in any mode to change the look of the current view. The HUD shows the active style.
+
+| Key | Style | Effect |
+| --- | --- | --- |
+| 1 | Clean PBR (default) | Original environment and light, with the post-process quad hidden |
+| 2 | Cel / Toon | Four brightness bands with ink lines at silhouettes and creases |
+| 3 | Painterly / Kuwahara | Edge-preserving smoothing and a warm canvas tint |
+| 4 | Retro PS1 / Lo-Fi | Chunky pixels, ordered dithering, reduced color depth and distance fog |
+
+Scripts can call `review.set_style(0)` through `review.set_style(3)`. The preview changes its own light, environment and camera-mounted screen pass. It reads screen color and depth, so authored finishes, split confirmations, colliders and gameplay triggers all carry through a style switch. The exported GLB needs no edits or reimport.
+
 In Walk, aim the crosshair at the dining tabletop and press **E**. It moves 1.5 metres along your horizontal viewing direction, taking its collider with it. Walk into the cleared space. Press **E** again from anywhere to restore the part. Leaving Walk also restores it. The HUD names the targeted part and marks the screen patch `[visual-only]`. The room shell and visual patches are fixed. The scan has gaps outside the observed area. If you fall through one, press P to return to the route.
 
 ## Install in an existing game

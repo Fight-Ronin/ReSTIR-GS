@@ -50,13 +50,19 @@ func update_status() -> void:
     else:
         $HUD/Status.text = "%.2f s   ·   Space play/pause   ·   ← → step   ·   R restart   ·   F free camera   ·   P walk" % frames[index][0]
 
+    $HUD/Status.text += "\n1–4 style: " + $Camera/Style.style_name($Camera/Style.current_style())
     if $Room.has_method("pending_confirmations"):
         var pending: Array = $Room.pending_confirmations()
         if not pending.is_empty():
             $HUD/Status.text += "   ·   C confirm split: " + ", ".join(pending)
         for warning in $Room.diagnostics():
             $HUD/Status.text += "\n" + warning
-        $HUD/Target.position.y = $HUD/Status.position.y + $HUD/Status.get_minimum_size().y + 4
+    $HUD/Target.position.y = $HUD/Status.position.y + $HUD/Status.get_minimum_size().y + 4
+
+
+func set_style(style_index: int) -> void:
+    $Camera/Style.set_style(style_index)
+    update_status()
 
 
 func start_walk() -> void:
@@ -193,6 +199,8 @@ func _process(delta: float) -> void:
 func _unhandled_input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         match event.keycode:
+            KEY_1, KEY_2, KEY_3, KEY_4:
+                set_style(event.keycode - KEY_1)
             KEY_C:
                 if $Room.has_method("pending_confirmations"):
                     var failed := false

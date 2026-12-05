@@ -24,7 +24,7 @@ def smoke(args):
 
 
 def freeze(args):
-    args.adapter.freeze(args.raw_dir, args.frozen_dir)
+    args.adapter.freeze(args.raw_dir, args.frozen_dir, complete_holes=args.complete_holes, smooth_iters=args.smooth)
 
 
 def score(args):
@@ -122,6 +122,8 @@ def main(argv=None):
     capture = commands.add_parser("freeze", help="Freeze a route and its predictions")
     capture.add_argument("raw_dir", type=Path)
     capture.add_argument("frozen_dir", type=Path)
+    capture.add_argument("--complete-holes", action="store_true", help="Fill small gaps in the fused surface")
+    capture.add_argument("--smooth", type=int, default=0, metavar="INT", help="Taubin smoothing iterations (default 0)")
     capture.set_defaults(run=freeze)
 
     assess = commands.add_parser("score", help="Score frozen predictions against the capture")
@@ -183,6 +185,8 @@ def main(argv=None):
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
+    if args.command == "freeze" and args.smooth < 0:
+        capture.error("--smooth must be nonnegative")
     if hasattr(args, "format"):
         try:
             args.adapter = get_adapter(args.format, args.raw_dir)

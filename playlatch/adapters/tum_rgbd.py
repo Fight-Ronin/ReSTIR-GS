@@ -236,14 +236,15 @@ def sample_trajectory(source, *, max_seconds=None):
     return [times[start], times[stop]], stamps[fit_sample], route
 
 
-def freeze(folder, output, *, max_seconds=None):
+def freeze(folder, output, *, max_seconds=None, complete_holes=False, smooth_iters=0):
     output = Path(output)
     if (output / "freeze.json").exists():
         raise FileExistsError("Use a fresh output directory to preserve the recorded prediction")
     with TUMSource(folder) as source:
         interval, fit, route = sample_trajectory(source, max_seconds=max_seconds)
         views = [source.observation(t) for t in fit]
-        return reconstruct.freeze_route(views, route, interval, output, source.raw_hashes())
+        return reconstruct.freeze_route(views, route, interval, output, source.raw_hashes(),
+                                        complete_holes=complete_holes, smooth_iters=smooth_iters)
 
 
 def _verify_lock(frozen, source):

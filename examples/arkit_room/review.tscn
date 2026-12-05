@@ -2,6 +2,15 @@
 
 [ext_resource type="Script" path="review.gd" id="review"]
 [ext_resource type="PackedScene" path="room.tscn" id="room"]
+[ext_resource type="Script" path="room_style.gd" id="style"]
+[ext_resource type="Shader" path="room_postprocess.gdshader" id="shader"]
+
+[sub_resource type="ShaderMaterial" id="postprocess"]
+resource_local_to_scene = true
+shader = ExtResource("shader")
+
+[sub_resource type="QuadMesh" id="screen"]
+size = Vector2(2, 2)
 
 [sub_resource type="CapsuleShape3D" id="capsule"]
 radius = 0.16
@@ -29,6 +38,16 @@ light_energy = 0.45
 
 [node name="Camera" type="Camera3D" parent="."]
 current = true
+
+[node name="Style" type="MeshInstance3D" parent="Camera" node_paths=PackedStringArray("world", "light")]
+visible = false
+cast_shadow = 0
+extra_cull_margin = 1.0
+material_override = SubResource("postprocess")
+mesh = SubResource("screen")
+script = ExtResource("style")
+world = NodePath("../../Environment")
+light = NodePath("../../Light")
 
 [node name="Walker" type="CharacterBody3D" parent="."]
 collision_layer = 0

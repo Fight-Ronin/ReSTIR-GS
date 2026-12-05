@@ -39,11 +39,35 @@ class CliTests(unittest.TestCase):
         freeze = self.enterContext(patch("playlatch.adapters.arkitscenes.freeze"))
         score = self.enterContext(patch("playlatch.adapters.arkitscenes.score"))
         main(["freeze", str(self.raw), "frozen"])
-        freeze.assert_called_once_with(self.raw, Path("frozen"))
+        freeze.assert_called_once_with(self.raw, Path("frozen"), complete_holes=False, smooth_iters=0)
         main(["score", str(self.raw), "frozen"])
         score.assert_called_once_with(self.raw, Path("frozen"), None)
         main(["score", str(self.raw), "frozen", "--ffmpeg", "/tools/ffmpeg"])
         score.assert_called_with(self.raw, Path("frozen"), "/tools/ffmpeg")
+
+    def test_freeze_completion_options(self):
+        out = self.raw / "frozen"
+        # Stub capture I/O and the expensive fusion, exercising both real adapters in between.
+        for fmt, module, reader, trajectory in (
+            ("arkit", "arkitscenes", "CaptureReader", ([0, 1], ({"stamp": []}, {}))),
+            ("tum", "tum_rgbd", "TUMSource", ([0, 1], [], {})),
+        ):
+            with (
+                self.subTest(fmt=fmt),
+                patch(f"playlatch.adapters.{module}.{reader}"),
+                patch(f"playlatch.adapters.{module}.sample_trajectory", return_value=trajectory),
+                patch("playlatch.core.reconstruct.freeze_route", autospec=True) as freeze,
+            ):
+                args = ["freeze", str(self.raw), str(out), "--format", fmt]
+                main([*args, "--complete-holes", "--smooth", "6"])
+                freeze.assert_called_once()
+                self.assertEqual(freeze.call_args.args[3], out)
+                self.assertEqual(freeze.call_args.kwargs, dict(complete_holes=True, smooth_iters=6))
+                with self.assertRaises(SystemExit) as failure, redirect_stderr(StringIO()) as err:
+                    main([*args, "--smooth", "-1"])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("--smooth must be nonnegative", err.getvalue())
+                freeze.assert_called_once()
 
     def test_tum_format_routing(self):
         from playlatch.adapters import tum_rgbd

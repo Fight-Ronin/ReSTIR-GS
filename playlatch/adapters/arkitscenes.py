@@ -150,7 +150,7 @@ def sample_trajectory(raw):
     return [float(start), float(end)], [dict(zip(names, map(np.stack, zip(*r)))) for r in (fit, route)]
 
 
-def freeze(folder, output):
+def freeze(folder, output, *, complete_holes=False, smooth_iters=0):
     from playlatch.core.reconstruct import freeze_route
 
     if (output / "freeze.json").exists():
@@ -161,7 +161,8 @@ def freeze(folder, output):
         source = ARKitScenesSource(reader)
         views = [source.observation(t) for t in fit["stamp"]]
     raw_hashes = {p.name: digest(p) for p in sorted(folder.iterdir()) if p.suffix in (".zip", ".traj")}
-    return freeze_route(views, route, interval, output, raw_hashes)
+    return freeze_route(views, route, interval, output, raw_hashes,
+                        complete_holes=complete_holes, smooth_iters=smooth_iters)
 
 
 def score(folder, output, ffmpeg):

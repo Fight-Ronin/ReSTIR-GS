@@ -445,6 +445,9 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
         shutil.copyfile(template / "project.godot.in", staged / "project.godot")
         for name in ("review.gd", "review.tscn"):
             shutil.copyfile(template / name, staged / name)
+        for name in ("room_style.gd", "room_postprocess.gdshader"):
+            if (template / name).is_file():
+                shutil.copyfile(template / name, staged / name)
         wrapper = ('[gd_scene format=3]\n\n[ext_resource type="PackedScene" path="generated/layout.tscn"'
                    ' id="layout"]\n\n[node name="Room" instance=ExtResource("layout")]\n')
         (staged / "room.tscn").write_text(wrapper)

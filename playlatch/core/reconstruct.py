@@ -288,12 +288,15 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False)+"\n")
 
 
-def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=None):
+def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=None,
+                 complete_holes=False, smooth_iters=0):
     """Freeze fit-only geometry and predictions from held-out camera calibration."""
     from fast_simplification import simplify
 
     if (output / "freeze.json").exists():
         raise FileExistsError("Use a fresh output directory to preserve the recorded prediction")
+    if smooth_iters < 0:
+        raise ValueError("Smoothing iterations must be nonnegative")
     output.mkdir(parents=True, exist_ok=True)
     if len(views) < 2:
         raise ValueError("At least two fit observations are required")
@@ -303,13 +306,28 @@ def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=No
     checks = [check_reprojection(views[i], views[i + 1], strict=False) for i in pairs]
     print("Fit-camera checks", [(round(c["time_s"][0], 1), c["tracks"], c["median_px"])
                                 for c in checks if not c["passed"]], flush=True)
-    v, f = fuse_depth(views, method="cubes")
+    completion = None
+    if complete_holes or smooth_iters > 0:
+        v, f, provenance = fuse_depth(views, method="cubes", complete_holes=complete_holes,
+                                      smooth_iters=smooth_iters, return_provenance=True)
+        # Face provenance belongs to the extracted surface, before decimation.
+        completion = dict(complete_holes=complete_holes, smooth_iters=smooth_iters,
+                          synthesized_faces=int(provenance["synthesized"].sum()),
+                          filled_voxels=provenance["filled_voxels"], measured_voxels=provenance["measured_voxels"],
+                          free_space_voxels=provenance["free_space_voxels"])
+    else:
+        v, f = fuse_depth(views, method="cubes")
     raw_faces = len(f)
     v, f = simplify(v, f, target_count=min(24000, raw_faces))
     tri = v[f]
     normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-    colors, _ = sample_appearance(v, f, views)
+    if completion is None:
+        colors, _ = sample_appearance(v, f, views)
+    else:
+        base, counts = _sample_appearance_counts(v, f, views)
+        colors, stats = surface_completion.complete_face_colors(v, f, views, base_colors=base, base_counts=counts)
+        completion.update(missing_color_faces=int((counts == 0).sum()), **stats)
     proxy, regions = style_normals(v, f) if style_normals else (normals, len(f))
     np.savez_compressed(output/"mesh.npz", vertices=v, faces=f, colors=colors, normals=normals, merged=proxy)
     near = max(np.linalg.norm(np.ptp(v, axis=0)) * 1e-4, 1e-7)
@@ -338,6 +356,8 @@ def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=No
                 interval_s=interval, fit_frames=len(views), review_frames=len(state),
                 raw_faces=raw_faces, faces=len(f), regions=regions, fit_pose_checks=checks,
                 segments=segments, thresholds=dict(support_m=0.05, separation_deg=5, correct_m=0.1))
+    if completion is not None:
+        lock["completion"] = completion
     write_json(output/"freeze.json", lock)
     print(json.dumps({k: lock[k] for k in ("interval_s", "fit_frames", "review_frames", "faces", "fit_pose_checks")}))
     eligible = [s for s in segments if s["frames"] >= 3]
