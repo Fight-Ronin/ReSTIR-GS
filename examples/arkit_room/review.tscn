@@ -17,6 +17,8 @@ radius = 0.16
 height = 1.45
 
 [sub_resource type="Environment" id="light"]
+; PlayLatch textured preview
+tonemap_mode = 3
 background_mode = 1
 background_color = Color(0.23, 0.27, 0.32, 1)
 ambient_light_source = 2

@@ -27,7 +27,11 @@ class ViewObservation:
 
 
 class CaptureSource(Protocol):
-    """capture_to_gltf maps capture-world positions into the exported world."""
+    """capture_to_gltf maps capture-world positions into the exported world.
+
+    Adapters may additionally expose texture_observation(stamp) on a finer
+    registered pixel grid. Selection and frozen routes use observation(stamp).
+    """
 
     capture_to_gltf: np.ndarray
 

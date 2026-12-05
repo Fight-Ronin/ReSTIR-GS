@@ -307,6 +307,33 @@ def room_overlay(parts, marks, source: CaptureSource, allowed, *, draw_row=overl
     return rows
 
 
+def smooth_corner_normals(vertices, faces, face_normals, *, crease_deg=50.0):
+    """Return area-weighted normals in face-corner order, preserving sharp creases."""
+    tri = vertices[faces]
+    area2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    length = np.linalg.norm(face_normals, axis=1, keepdims=True)
+    unit = face_normals / np.maximum(length, 1e-30)
+    weighted = unit * area2[:, None]
+
+    # Corners at the same vertex form a contiguous incidence list. Visit one
+    # neighbor per active corner per iteration without building a dense matrix.
+    vertex = faces.ravel()
+    ordered = np.argsort(vertex, kind="stable")
+    count = np.bincount(vertex, minlength=len(vertices))
+    first = (count.cumsum() - count)[vertex]
+    degree = count[vertex]
+    corner = np.arange(len(vertex))
+    summed = np.zeros((len(corner), 3), dtype=float)
+    cutoff = np.cos(np.deg2rad(crease_deg))
+    for offset in range(degree.max(initial=0)):
+        corner = corner[degree[corner] > offset]
+        neighbor = ordered[first[corner] + offset] // 3
+        blend = np.einsum("ij,ij->i", unit[corner // 3], unit[neighbor]) >= cutoff
+        summed[corner[blend]] += weighted[neighbor[blend]]
+    length = np.linalg.norm(summed, axis=1, keepdims=True)
+    return np.divide(summed, length, out=np.repeat(unit, 3, axis=0), where=length > 1e-15).reshape(-1, 3, 3)
+
+
 def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None):
     doc = dict(asset={"version": "2.0", "generator": "PlayLatch"}, scene=0, scenes=[dict(nodes=[0])],
                nodes=[dict(name="RoomGeometry", children=[], extras={})], meshes=[], buffers=[{}], bufferViews=[], accessors=[],
@@ -334,12 +361,18 @@ def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None
         doc["nodes"].append(node)
         if not len(part.faces):
             continue  # Keep RoomShell at child index 0 even when parts consume all source faces.
-        # Expand corners so flat normals and captured face colors survive a standard glTF import.
         faces = part.faces[:, ::-1] if reverse_winding else part.faces
         tri = (part.vertices[faces.ravel()] @ linear.T + capture_to_gltf[:3, 3]).astype("<f4")
-        normals = part.normals @ normal_transform
+        if atlas_rgb is None:
+            source_normals = part.normals
+        else:
+            corners = smooth_corner_normals(part.vertices, part.faces, part.normals)
+            if reverse_winding:
+                corners = corners[:, ::-1]
+            source_normals = corners.reshape(-1, 3)
+        normals = source_normals @ normal_transform
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
-        normal = np.repeat(normals, 3, axis=0).astype("<f4")
+        normal = (np.repeat(normals, 3, axis=0) if atlas_rgb is None else normals).astype("<f4")
         attrs = {semantic: append_array(doc, binary, data, "VEC3", 5126, 34962)
                  for semantic, data in (("POSITION", tri), ("NORMAL", normal))}
         if atlas_rgb is None:
@@ -467,8 +500,12 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
             if not re.search(r"^\s*\[editor_plugins\]\s*(?:;.*)?$", project.read_text(), re.M):
                 with project.open("a") as config:
                     config.write('\n[editor_plugins]\nenabled=PackedStringArray("res://addons/playlatch/plugin.cfg")\n')
-        for name in ("review.gd", "review.tscn"):
-            shutil.copyfile(template / name, staged / name)
+        shutil.copyfile(template / "review.gd", staged / "review.gd")
+        preview = (template / "review.tscn").read_bytes()
+        if not textured:
+            # Omit opt-in preview properties while preserving the authored scene's bytes.
+            preview = re.sub(rb"(?m)^; PlayLatch textured preview\r?\n[^\r\n]*\r?\n", b"", preview)
+        (staged / "review.tscn").write_bytes(preview)
         for name in ("room_style.gd", "room_postprocess.gdshader"):
             if (template / name).is_file():
                 shutil.copyfile(template / name, staged / name)

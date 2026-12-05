@@ -20,6 +20,12 @@ ROOM_PREFIX = "polycam"
 TEMPLATE = Path(__file__).resolve().parents[2] / "examples/arkit_room"
 GL_TO_CV = np.diag([1., -1., -1., 1.])
 MAX_IMAGE_EDGE = 640  # Freeze retains all fit observations in memory for fusion.
+MAX_TEXTURE_EDGE = 1920
+
+
+def _bounded_size(size, max_edge):
+    scale = min(1., max_edge / max(size))
+    return tuple(max(1, round(edge * scale)) for edge in size)
 
 
 @dataclass
@@ -101,9 +107,7 @@ class PolycamSource:
                 raise ValueError(f"No registered RGB, depth and camera frames in {path}")
             self._stamps = tuple(sorted(self.frames))
             self.origin = self._stamps[0]
-            w, h = self.frames[self.origin].size
-            scale = min(1., MAX_IMAGE_EDGE / max(w, h))
-            self.size = (max(1, round(w * scale)), max(1, round(h * scale)))
+            self.size = _bounded_size(self.frames[self.origin].size, MAX_IMAGE_EDGE)
             self._resources = resources.pop_all()
 
     def __enter__(self):
@@ -181,9 +185,9 @@ class PolycamSource:
     def registered_stamps(self):
         return self._stamps
 
-    def _intrinsics(self, frame):
+    def _intrinsics(self, frame, size=None):
         # Resize about pixel centers, then rectify about the scaled principal point.
-        sx, sy = np.asarray(self.size) / frame.size
+        sx, sy = np.asarray(self.size if size is None else size) / frame.size
         k = frame.k.copy()
         k[0, 0] *= sx
         k[1, 1] *= sy
@@ -200,25 +204,33 @@ class PolycamSource:
         return image
 
     def observation(self, stamp):
+        return self._observation(stamp, texture=False)
+
+    def texture_observation(self, stamp):
+        return self._observation(stamp, texture=True)
+
+    def _observation(self, stamp, *, texture):
         frame = self.frames[stamp]
         color = self._image(frame.rgb, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        native = color.shape[1::-1]
+        size = _bounded_size(native, MAX_TEXTURE_EDGE) if texture and max(native) > MAX_IMAGE_EDGE else self.size
         depth = self._image(frame.depth, cv2.IMREAD_UNCHANGED)
         if depth.dtype != np.uint16 or depth.ndim != 2:
             raise ValueError(f"Expected a single-channel uint16 depth PNG: {frame.depth}")
-        color = cv2.resize(color, self.size, interpolation=cv2.INTER_LINEAR)
-        depth = cv2.resize(depth, self.size, interpolation=cv2.INTER_NEAREST_EXACT)
+        color = cv2.resize(color, size, interpolation=cv2.INTER_LINEAR)
+        depth = cv2.resize(depth, size, interpolation=cv2.INTER_NEAREST_EXACT)
         if self.filter_confidence and frame.confidence:
             conf = self._image(frame.confidence, cv2.IMREAD_UNCHANGED)
             if conf.ndim != 2:
                 raise ValueError(f"Expected a single-channel confidence image: {frame.confidence}")
-            depth[cv2.resize(conf, self.size, interpolation=cv2.INTER_NEAREST_EXACT) != 2] = 0
-        k, square = self._intrinsics(frame)
+            depth[cv2.resize(conf, size, interpolation=cv2.INTER_NEAREST_EXACT) != 2] = 0
+        k, square = self._intrinsics(frame, size)
         if k[1, 1] != square[1, 1]:
             # The same pinhole rays must address both color and metric depth.
             warp = (square @ np.linalg.inv(k))[:2]
-            color = cv2.warpAffine(color, warp, self.size, flags=cv2.INTER_LINEAR)
-            depth = cv2.warpAffine(depth, warp, self.size, flags=cv2.INTER_NEAREST)
-        return ViewObservation(stamp, self.size, square, frame.world_to_cam,
+            color = cv2.warpAffine(color, warp, size, flags=cv2.INTER_LINEAR)
+            depth = cv2.warpAffine(depth, warp, size, flags=cv2.INTER_NEAREST)
+        return ViewObservation(stamp, size, square, frame.world_to_cam,
                                cv2.cvtColor(color, cv2.COLOR_BGR2RGB), depth.astype("f4") * frame.depth_scale,
                                stamp - self.origin)
 

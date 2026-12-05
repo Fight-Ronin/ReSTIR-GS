@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -176,6 +177,46 @@ class TextureTests(unittest.TestCase):
         self.assertGreater((atlas == [255, 0, 0]).all(axis=2).sum(), 100)
         self.assertGreater(stats["fallback_texels"], 0)
 
+        # Only the relaxed depth band admits the wall. Every red tap must still
+        # fail mesh visibility, even though its measured depth now favors the wall.
+        relaxed = ViewObservation(1, view.size, K, view.world_to_cam, rgb, np.full((160, 160), 2.12))
+        atlas, stats = bake_atlas(parts, uv, InMemoryCaptureSource([relaxed]), [1], texture_size=256)
+        self.assertGreater(stats["relaxed_baked_texels"], 0)
+        self.assertEqual(stats["baked_texels"], stats["relaxed_baked_texels"])
+        self.assertEqual(atlas[wall_pixels, 0].max(), 0)
+        self.assertTrue((atlas[hidden] == back.colors[0]).all())
+        self.assertGreater(atlas[wall_pixels, 2].max(), 220)
+
+    def test_primary_color_takes_priority_across_views(self):
+        parts = [wall()]
+        uv, _ = pack_uv_atlas(parts, texture_size=64)
+        for depths in ((2.12, 2.), (2., 2.12)):
+            frames = [ViewObservation(i, (160, 160), K, np.eye(4),
+                                      np.full((160, 160, 3), 210 if z == 2. else 10, np.uint8),
+                                      np.full((160, 160), z)) for i, z in enumerate(depths)]
+            atlas, stats = bake_atlas(parts, uv, InMemoryCaptureSource(frames), [0, 1], texture_size=64)
+            self.assertTrue((atlas == 210).all())
+            self.assertEqual(stats["relaxed_baked_texels"], 0)
+
+    def test_relaxed_grazing_angle(self):
+        parts = [wall()]
+        uv, _ = pack_uv_atlas(parts, texture_size=65)
+        target = np.array([0., 0., 2.])
+        k = K.copy()
+        k[:2, 2] = 80  # Keep the central depth tap on the target at grazing incidence.
+        for cosine, visible in ((.10, True), (.02, False)):
+            sine = np.sqrt(1 - cosine**2)
+            rotation = np.array([[cosine, 0, -sine], [0, 1, 0], [sine, 0, cosine]])
+            pose = np.eye(4)
+            pose[:3, :3] = rotation
+            pose[:3, 3] = target - rotation @ target
+            view = ViewObservation(0, (160, 160), k, pose, np.full((160, 160, 3), 210, np.uint8),
+                                   np.zeros((160, 160)))
+            atlas, stats = bake_atlas(parts, uv, InMemoryCaptureSource([view]), [0], texture_size=65)
+            np.testing.assert_array_equal(atlas[32, 32], [210]*3 if visible else parts[0].colors[0])
+            if visible:
+                self.assertGreater(stats["relaxed_baked_texels"], 0)
+
     def test_signed_normals_depth_and_fit_sampling(self):
         part = wall()
         part.normals *= -1
@@ -270,11 +311,115 @@ class TextureTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, 2)
         self.assertIn("--texture-size must be at least 64", err.getvalue())
 
+    def test_crease_normals_in_exported_glb(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for angle in (20, 90):
+            radians = np.deg2rad(angle)
+            part = mesh_part("Fold", [[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                                      [0, -2 * np.cos(radians), -2 * np.sin(radians)]],
+                             [[0, 1, 2], [1, 0, 3]], [54, 76, 98])
+            flat = np.repeat(part.normals[:, None, :], 3, axis=1)
+            smooth = flat.copy()
+            if angle == 20:
+                # The second triangle has twice the area of the first.
+                shared = part.normals[0] + 2 * part.normals[1]
+                smooth[:, :2] = shared / np.linalg.norm(shared)
+            uv, _ = pack_uv_atlas([part], texture_size=64)
+            for transform in (np.eye(4), np.diag([-1., 2., .5, 1.])):
+                for textured in (False, True):
+                    with self.subTest(angle=angle, reflected=transform[0, 0] < 0, textured=textured):
+                        options = dict(atlas_rgb=np.zeros((64, 64, 3), np.uint8), uv_per_part=uv) if textured else {}
+                        room_export.write_mesh(root / "fold.glb", [part], transform, **options)
+                        doc, binary = glb.load_glb(root / "fold.glb")
+                        attr = doc["meshes"][0]["primitives"][0]["attributes"]
+                        actual = glb.array(doc, binary, attr["NORMAL"])
+                        expected = (smooth if textured else flat) / transform.diagonal()[:3]
+                        expected /= np.linalg.norm(expected, axis=2, keepdims=True)
+                        if transform[0, 0] < 0:
+                            expected = expected[:, ::-1]
+                        expected = expected.reshape(-1, 3).astype("<f4")
+                        if textured:
+                            np.testing.assert_allclose(actual, expected, atol=1e-7)
+                        else:
+                            np.testing.assert_array_equal(actual, expected)
+
+    def test_polycam_hd_checkerboard(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        raw, frozen = root / "raw", root / "frozen"
+        raw.mkdir()
+        frozen.mkdir()
+        # One-pixel checks, with a 1/32-pixel offset between atlas centers and
+        # the native sensor grid to exercise bilinear sampling on both grids.
+        y, x = np.ogrid[:800, :1200]
+        checker = (32 + 192 * ((x + y) % 2)).astype(np.uint8)
+        Image.fromarray(checker).save(raw / "rgb.png")
+        depth = np.full((200, 300), 2000, np.uint16)
+        depth[:10] = 1000
+        Image.fromarray(depth).save(raw / "depth.png")
+        metadata = dict(w=1200, h=800, fl_x=640, fl_y=640, cx=599.5 + 1/32, cy=399.5,
+                        coordinate_convention="opencv", frames=[dict(file_path="rgb.png", depth_file_path="depth.png",
+                                                                      transform_matrix=np.eye(4).tolist())])
+        (raw / "transforms.json").write_text(json.dumps(metadata))
+        with polycam.PolycamSource(raw) as source:
+            low, hd = source.observation(0), source.texture_observation(0)
+            self.assertEqual(low.size, (640, 427))
+            self.assertEqual(hd.size, (1200, 800))
+            np.testing.assert_array_equal(hd.k, [[640, 0, metadata["cx"]], [0, 640, 399.5], [0, 0, 1]])
+            np.testing.assert_allclose(low.k, [[640*640/1200, 0, (600 + 1/32)*640/1200 - .5],
+                                               [0, 640*640/1200, 213], [0, 0, 1]])
+            np.testing.assert_array_equal(hd.depth_m, np.repeat(np.repeat(depth, 4, axis=0), 4, axis=1) / 1000)
+            np.testing.assert_array_equal(hd.rgb[..., 0], checker)
+            part = wall()
+            np.savez(frozen / "mesh.npz", **{k: getattr(part, k) for k in ("vertices", "faces", "normals", "colors")})
+            np.savez(frozen / "prediction.npz", fit_stamps=[0.], time=[0.], world_to_cam=[low.world_to_cam],
+                     size=[low.size], k=[low.k])
+            artifacts = {name: glb.digest(frozen / name) for name in ("mesh.npz", "prediction.npz")}
+            (frozen / "freeze.json").write_text(json.dumps(dict(raw=source.raw_hashes(), artifacts=artifacts)))
+
+        def export_psnr(room):
+            result = polycam.export(frozen, raw, room, textured=True, texture_size=648)
+            self.assertEqual(result["texture_bake"]["baked_texels"], 640**2)
+            doc, binary = glb.load_glb(room / "generated" / result["glb"])
+            recovered = embedded_png(self, doc, binary)[4:-4, 4:-4, 0]
+            truth = checker[80:720, 280:920]
+            return 10 * np.log10(255**2 / np.mean((recovered.astype(float) - truth)**2))
+
+        with patch.object(polycam.PolycamSource, "texture_observation", polycam.PolycamSource.observation):
+            before = export_psnr(root / "low")
+        after = export_psnr(root / "hd")
+        self.assertGreater(after, 30)
+        self.assertGreater(after - before, 20)
+        print(f"POLYCAM 640x427={before:.6f} dB 1200x800={after:.6f} dB")
+
+    def test_polycam_hd_cap_and_square_pixel_rectification(self):
+        raw = Path(self.enterContext(TemporaryDirectory()))
+        # The RGB is twice the calibration resolution. Depth has a matching
+        # stripe at one eighth of RGB resolution.
+        image = np.zeros((1600, 2400), np.uint8)
+        image[896:912] = 255
+        depth = np.full((200, 300), 2000, np.uint16)
+        depth[112:114] = 1000
+        Image.fromarray(image).save(raw / "rgb.png")
+        Image.fromarray(depth).save(raw / "depth.png")
+        frame = dict(file_path="rgb.png", depth_file_path="depth.png", transform_matrix=np.eye(4).tolist())
+        (raw / "transforms.json").write_text(json.dumps(dict(
+            w=1200, h=800, fl_x=600, fl_y=300, cx=599.5, cy=399.5, frames=[frame])))
+        with polycam.PolycamSource(raw) as source:
+            view = source.texture_observation(0)
+            self.assertEqual(view.size, (1920, 1280))
+            np.testing.assert_array_equal(view.k, [[960, 0, 959.5], [0, 960, 639.5], [0, 0, 1]])
+            np.testing.assert_array_equal(view.rgb[[760, 804, 841], 960, 0], [0, 255, 0])
+            np.testing.assert_array_equal(view.depth_m[[760, 804, 841], 960], [2, 1, 2])
+
     def test_polycam_textured_export(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         raw, frozen, room = root / "raw", root / "frozen", root / "room"
         make_transforms(raw)
         with polycam.PolycamSource(raw) as source:
+            for stamp in source.registered_stamps():
+                standard, textured = source.observation(stamp), source.texture_observation(stamp)
+                for field in ("size", "k", "rgb", "depth_m", "world_to_cam"):
+                    np.testing.assert_array_equal(getattr(standard, field), getattr(textured, field))
             freeze_with_tetrahedra(source, frozen)
         result = export_cli(frozen, raw, room, "--textured", "--texture-size", "256")
         self.assertGreater(result["texture_bake"]["baked_texels"], 0)
@@ -287,8 +432,11 @@ func _initialize():
     check_room.call_deferred()
 
 func check_room():
-    var room = load("res://room.tscn").instantiate()
-    root.add_child(room)
+    var preview = load("res://review.tscn").instantiate()
+    root.add_child(preview)
+    var room = preview.get_node("Room")
+    var environment: Environment = preview.get_node("Environment").environment
+    assert(environment.tonemap_mode == Environment.TONE_MAPPER_ACES)
     await physics_frame
     var shell: MeshInstance3D = room.get_node("RoomGeometry/RoomShell")
     var surface := shell.get_active_material(0) as StandardMaterial3D
@@ -317,8 +465,9 @@ class CapturedRoomTests(unittest.TestCase):
         elapsed = perf_counter() - start
         stats = result["texture_bake"]
         self.assertEqual(stats["texture_size"], 1024)
-        self.assertEqual(stats["views_used"], 32)
-        self.assertGreater(stats["baked_texels"], 0)
+        self.assertEqual(stats["views_used"], 96)
+        self.assertGreaterEqual(stats["baked_texels"] / stats["valid_texels"], .90)
+        self.assertGreater(stats["relaxed_baked_texels"], 0)
         self.assertEqual(stats["baked_texels"] + stats["fallback_texels"], stats["valid_texels"])
         generated = room / "generated"
         model = generated / result["glb"]

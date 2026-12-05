@@ -192,7 +192,7 @@ def _rasterize(parts, uv_per_part, size):
     return pos, normal, face_id, part_id
 
 
-def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum):
+def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, *, relaxed):
     pose = view.world_to_cam
     cam = pos @ pose[:3, :3].T + pose[:3, 3]
     z = cam[:, 2]
@@ -201,17 +201,18 @@ def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum):
     cosine = np.sum(direction * normal, axis=1) / np.maximum(np.linalg.norm(direction, axis=1), 1e-20)
     cosine = np.where(two_sided, abs(cosine), cosine)
     bounds = np.array(view.size) - 1
-    ids = np.flatnonzero((z > 0.05) & (cosine > 0.15) & ((xy >= 0) & (xy <= bounds)).all(axis=1))
+    min_cosine, tolerance = (0.04, 0.18) if relaxed else (0.15, 0.08)
+    ids = np.flatnonzero((z > 0.05) & (cosine > min_cosine) & ((xy >= 0) & (xy <= bounds)).all(axis=1))
 
     def visible(pixel, distance):
         x, y = pixel.T
         measured = view.depth_m[y, x]
-        return (distance <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(distance - measured) <= 0.08))
+        return (distance <= depth[y, x] + 0.03) & ((measured <= 0) | (abs(distance - measured) <= tolerance))
 
     ids = ids[visible(np.rint(xy[ids]).astype(int), z[ids])]
     base = np.floor(xy[ids]).astype(int)
     frac = xy[ids] - base
-    weights = cosine[ids]**6 / (z[ids]**3 + 0.01)
+    weights = cosine[ids]**2 / (z[ids]**2 + 0.05) if relaxed else cosine[ids]**6 / (z[ids]**3 + 0.01)
     # Test each bilinear tap as well as the central depth sample so a foreground
     # silhouette cannot tint a visible background texel at a subpixel boundary.
     for offset in ((0, 0), (1, 0), (0, 1), (1, 1)):
@@ -239,7 +240,7 @@ def _uv_stats(parts, uv_per_part, size):
     return dict(chart_count=count, px_per_meter=float(size * np.sqrt(uv_area / world_area)) if world_area else 0.)
 
 
-def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=32, gutter_px=4,
+def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=96, gutter_px=4,
                packing=None):
     """Bake fit observations at texel centers.
 
@@ -263,24 +264,38 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     vertices = np.concatenate([p.vertices for p in parts])
     offsets = np.cumsum([0] + [len(p.vertices) for p in parts[:-1]])
     faces = np.concatenate([p.faces + offset for p, offset in zip(parts, offsets)])
-    rgb_sum = np.zeros_like(pos)
-    weight_sum = np.zeros(len(pos), np.float32)
     stamps = sorted(fit_stamps)
     selected = np.linspace(0, len(stamps) - 1, min(max_views, len(stamps)), dtype=int)
-    for index in selected:
-        view = source.observation(stamps[index])
-        rotation = view.world_to_cam[:3, :3]
-        eye = -rotation.T @ view.world_to_cam[:3, 3]
-        depth, _ = depth_buffer(vertices, faces, rotation, eye, view.k, view.size, 0.05)
-        for start_id in range(0, len(pos), 131072):
-            s = slice(start_id, start_id + 131072)
-            _sample_view(view, depth, eye, pos[s], normal[s], two_sided[s], rgb_sum[s], weight_sum[s])
-    baked = weight_sum > 0
-    color[baked] = np.rint(rgb_sum[baked] / weight_sum[baked, None]).clip(0, 255).astype(np.uint8)
+    observation = getattr(source, "texture_observation", source.observation)
+
+    def sample_views(points, normals, sides, *, relaxed):
+        rgb_sum = np.zeros_like(points)
+        weight_sum = np.zeros(len(points), np.float32)
+        for index in selected:
+            view = observation(stamps[index])
+            rotation = view.world_to_cam[:3, :3]
+            eye = -rotation.T @ view.world_to_cam[:3, 3]
+            depth, _ = depth_buffer(vertices, faces, rotation, eye, view.k, view.size, 0.05)
+            for start_id in range(0, len(points), 131072):
+                s = slice(start_id, start_id + 131072)
+                _sample_view(view, depth, eye, points[s], normals[s], sides[s], rgb_sum[s], weight_sum[s],
+                             relaxed=relaxed)
+        baked = weight_sum > 0
+        return baked, np.rint(rgb_sum[baked] / weight_sum[baked, None]).clip(0, 255).astype(np.uint8)
+
+    primary, samples = sample_views(pos, normal, two_sided, relaxed=False)
+    color[primary] = samples
+    missing = np.flatnonzero(~primary)
+    relaxed_count = 0
+    if len(missing):
+        recovered, samples = sample_views(pos[missing], normal[missing], two_sided[missing], relaxed=True)
+        color[missing[recovered]] = samples
+        relaxed_count = int(recovered.sum())
     atlas = np.empty((texture_size, texture_size, 3), np.uint8)
     atlas[valid] = color
     nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
     atlas = atlas[tuple(nearest)]
-    stats.update(texture_size=texture_size, valid_texels=len(pos), baked_texels=int(baked.sum()),
-                 fallback_texels=int((~baked).sum()), views_used=len(selected), bake_s=perf_counter() - start)
+    stats.update(texture_size=texture_size, valid_texels=len(pos), baked_texels=int(primary.sum()) + relaxed_count,
+                 relaxed_baked_texels=relaxed_count, fallback_texels=len(missing) - relaxed_count,
+                 views_used=len(selected), bake_s=perf_counter() - start)
     return atlas, stats
