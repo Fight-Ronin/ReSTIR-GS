@@ -442,8 +442,10 @@ class AutoSelectResult:
     stats: dict
 
 
-def auto_select_part(
-    frozen_dir: str | Path,
+def auto_select_from_arrays(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    fit_stamps: Sequence[float] | np.ndarray,
     source: CaptureSource,
     name: str,
     seed_stamp: float,
@@ -459,14 +461,10 @@ def auto_select_part(
     capture_id: str | None = None,
     existing_selection: dict | None = None,
 ) -> AutoSelectResult:
-    """Segment an object from 1 click (or box), vote across multiple calibrated views in 3D,
-    and emit a standard PlayLatch selection.json entry plus an Image-to-3D RGBA cutout."""
-    frozen = Path(frozen_dir)
-    with np.load(frozen / "mesh.npz") as mesh_data:
-        vertices = np.asarray(mesh_data["vertices"], dtype=float)
-        faces = np.asarray(mesh_data["faces"], dtype=int)
-    with np.load(frozen / "prediction.npz") as pred_data:
-        fit_stamps = np.asarray(pred_data["fit_stamps"], dtype=float)
+    """In-memory multi-view 3D triangle voting segmentation from 1 click or box."""
+    vertices = np.asarray(vertices, dtype=float)
+    faces = np.asarray(faces, dtype=int)
+    fit_stamps = np.asarray(fit_stamps, dtype=float)
 
     # Snap seed_stamp to the closest valid fit_stamp so export-room accepts it cleanly.
     snap_idx = int(np.argmin(np.abs(fit_stamps - float(seed_stamp))))
@@ -474,8 +472,16 @@ def auto_select_part(
     seed_view = source.observation(fit_stamp)
 
     seg_backend = resolve_backend(backend, source.capture_to_gltf, model_id=model_id)
-    seed_mask = seg_backend.segment_view(seed_view, point_xy=point_xy, neg_points_xy=neg_points_xy,
-                                         box_xyxy=box_xyxy)
+    try:
+        seed_mask = seg_backend.segment_view(seed_view, point_xy=point_xy, neg_points_xy=neg_points_xy,
+                                             box_xyxy=box_xyxy)
+    except Exception:
+        if backend == "auto" and isinstance(seg_backend, SAM2Backend):
+            seg_backend = DepthRegionBackend(source.capture_to_gltf)
+            seed_mask = seg_backend.segment_view(seed_view, point_xy=point_xy, neg_points_xy=neg_points_xy,
+                                                 box_xyxy=box_xyxy)
+        else:
+            raise
     if int(seed_mask.sum()) < 25:
         raise ValueError(f"Segmentation produced too few pixels ({int(seed_mask.sum())}) for {name!r}")
 
@@ -543,7 +549,7 @@ def auto_select_part(
         editable_material=True,
     )
 
-    cap_id = capture_id or (existing_selection or {}).get("capture") or frozen.parent.name
+    cap_id = capture_id or (existing_selection or {}).get("capture") or "capture"
     if existing_selection is not None:
         selection = dict(
             capture=existing_selection.get("capture", cap_id),
@@ -586,3 +592,37 @@ def auto_select_part(
     )
     return AutoSelectResult(selection=selection, part=part_entry, voted_faces=voted_idx,
                             cutout_path=cutout_path, preview_path=preview_path, stats=stats)
+
+
+def auto_select_part(
+    frozen_dir: str | Path,
+    source: CaptureSource,
+    name: str,
+    seed_stamp: float,
+    *,
+    point_xy=None,
+    neg_points_xy=(),
+    box_xyxy=None,
+    backend: str | MaskBackend = "auto",
+    model_id: str = "facebook/sam2.1-hiera-small",
+    max_views: int = 8,
+    min_vote_ratio: float = 0.45,
+    output_dir: str | Path | None = None,
+    capture_id: str | None = None,
+    existing_selection: dict | None = None,
+) -> AutoSelectResult:
+    """Segment an object from 1 click (or box), vote across multiple calibrated views in 3D,
+    and emit a standard PlayLatch selection.json entry plus an Image-to-3D RGBA cutout."""
+    frozen = Path(frozen_dir)
+    with np.load(frozen / "mesh.npz") as mesh_data:
+        vertices = np.asarray(mesh_data["vertices"], dtype=float)
+        faces = np.asarray(mesh_data["faces"], dtype=int)
+    with np.load(frozen / "prediction.npz") as pred_data:
+        fit_stamps = np.asarray(pred_data["fit_stamps"], dtype=float)
+    return auto_select_from_arrays(
+        vertices, faces, fit_stamps, source, name, seed_stamp,
+        point_xy=point_xy, neg_points_xy=neg_points_xy, box_xyxy=box_xyxy,
+        backend=backend, model_id=model_id, max_views=max_views, min_vote_ratio=min_vote_ratio,
+        output_dir=output_dir, capture_id=capture_id or frozen.parent.name,
+        existing_selection=existing_selection,
+    )

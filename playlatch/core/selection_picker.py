@@ -245,10 +245,35 @@ class SelectionSession:
             rgb[~(depth > 0)] = (236, 76, 152)
         return _png(Image.fromarray(rgb))
 
-    def wand_outline(self, stamp, x, y, *, mode="object"):
+    def wand_outline(self, stamp, x, y, *, mode="object", name=None):
         if (isinstance(stamp, bool) or not isinstance(stamp, (float, int, np.floating, np.integer))
                 or stamp not in self.allowed):
             raise ValueError("Expected a registered fit stamp")
+        if mode == "multiview":
+            from playlatch.frontends.segment import auto_select_from_arrays
+
+            view = self.source.observation(stamp)
+            w, h = view.size
+            for coord, size in ((x, w), (y, h)):
+                if isinstance(coord, bool) or not isinstance(coord, (int, np.integer)) or not 0 <= coord < size:
+                    raise ValueError("Expected integer pixel coordinates inside the fit frame")
+            part_name = (name or "Part").strip() or "Part"
+            safe_name = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in part_name)
+            cutout_dir = self.output_path.parent / "cutouts"
+            res = auto_select_from_arrays(
+                self.mesh["vertices"], self.mesh["faces"], self.stamps, self.source,
+                safe_name, float(stamp), point_xy=(int(x), int(y)),
+                backend="auto", output_dir=cutout_dir, capture_id=self.capture_id,
+            )
+            return dict(
+                outline=res.part["outline"],
+                pixels=res.stats["voted_seed_px"],
+                mode="multiview",
+                backend=res.stats["backend"],
+                views_voted=res.stats["views_voted"],
+                voted_faces=res.stats["voted_faces"],
+                cutout_path=str(res.cutout_path) if res.cutout_path else None,
+            )
         return wand_outline(self.source.observation(stamp), x, y, mode=mode)
 
     def preview_selection(self, config):
@@ -372,7 +397,10 @@ class PickerHandler(BaseHTTPRequestHandler):
             if self.path == "/api/wand":
                 if not isinstance(config, dict) or not {"stamp", "x", "y"} <= config.keys():
                     raise ValueError("Expected a wand request with stamp, x and y")
-                result = session.wand_outline(config["stamp"], config["x"], config["y"], mode=config.get("mode", "object"))
+                result = session.wand_outline(
+                    config["stamp"], config["x"], config["y"],
+                    mode=config.get("mode", "object"), name=config.get("name"),
+                )
             elif self.path == "/api/save":
                 result = session.save_selection(config)
             else:
@@ -427,6 +455,7 @@ figure{margin:1rem 0;padding-top:1rem;border-top:1px solid #394649}figure img{di
 <div id="editor" hidden><label class="line">Name <input type="text" id="name"></label>
 <div class="fields" id="partFields"><label>Draw <select id="ring"></select></label>
 <label>Click tool <select id="clickTool"><option value="draw">Draw vertices</option>
+<option value="multiview">Auto · Multi-view 3D (SAM2/Depth)</option>
 <option value="object">Wand · connected 3D object</option>
 <option value="plane">Wand · planar surface</option></select></label>
 <div class="line"><button id="undo">Undo point</button><button id="clearRing">Clear polygon</button></div>
@@ -645,10 +674,11 @@ canvas.onpointerdown=async e=>{
       busy=true; el("workspace").inert=el("actions").inert=true;
       note("Finding the clicked surface…");
       try {
-        const res=await api("/api/wand",{stamp,x:p[0],y:p[1],mode:tool==="draw"?"object":tool});
+        const res=await api("/api/wand",{stamp,x:p[0],y:p[1],mode:tool==="draw"?"object":tool,name:m.name});
         m.fit_stamp=stamp; m.outline=res.outline;
         changed(); editor(); draw();
-        note("Selected "+res.pixels+" depth pixels. Preview to check the mesh faces.");
+        const extra=res.mode==="multiview"?" ("+res.backend+", "+res.views_voted+" views, "+res.voted_faces+" 3D faces)":"";
+        note("Selected "+res.pixels+" pixels"+extra+". Preview to check the mesh faces.");
       } catch (err) {note(err.message,true);}
       finally {busy=false; el("workspace").inert=el("actions").inert=false;}
       return;

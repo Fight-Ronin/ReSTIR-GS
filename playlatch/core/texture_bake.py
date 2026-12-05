@@ -161,10 +161,76 @@ def _shelf_layout(extents, texture_size, gutter_px):
     return lo, shelves(lo)
 
 
-def pack_uv_atlas(parts, *, texture_size=2048, gutter_px=4):
-    """Return corner UV arrays in face order and measured packing statistics."""
+def _pack_uv_xatlas(parts, *, texture_size=2048, gutter_px=4):
+    """Parameterize and pack all parts using optional xatlas for high UV fill efficiency."""
+    import xatlas
+
+    atlas = xatlas.Atlas()
+    non_empty = []
+    for i, part in enumerate(parts):
+        if len(part.faces) == 0:
+            continue
+        atlas.add_mesh(
+            np.ascontiguousarray(part.vertices, dtype=np.float32),
+            np.ascontiguousarray(part.faces, dtype=np.uint32),
+        )
+        non_empty.append(i)
+    if not non_empty:
+        raise ValueError("Cannot pack an atlas without faces")
+    pack_opts = xatlas.PackOptions()
+    pack_opts.padding = int(gutter_px)
+    pack_opts.resolution = int(texture_size)
+    pack_opts.bilinear = True
+    pack_opts.blockAlign = True
+    atlas.generate(pack_options=pack_opts)
+    w = max(int(atlas.width), 1)
+    h = max(int(atlas.height), 1)
+    scale_x, scale_y = float(w), float(h)
+
+    uvs = [np.empty((0, 2), dtype=np.float32) for _ in parts]
+    total_uv_area = 0.0
+    total_world_area = 0.0
+    for mesh_idx, part_idx in enumerate(non_empty):
+        _, indices, verts_uv = atlas[mesh_idx]
+        part = parts[part_idx]
+        verts_uv = np.asarray(verts_uv, dtype=np.float64)
+        if len(verts_uv) and verts_uv.max() > 1.01:
+            verts_uv = np.column_stack((verts_uv[:, 0] / scale_x, verts_uv[:, 1] / scale_y))
+        corners = verts_uv[np.asarray(indices, dtype=np.int64).ravel()].reshape(-1, 3, 2)
+        if len(corners) != len(part.faces):
+            raise RuntimeError(f"xatlas returned {len(corners)} faces for {len(part.faces)} input faces")
+        total_uv_area += float(np.abs(_cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])).sum() * 0.5)
+        tri = part.vertices[part.faces]
+        total_world_area += float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum() * 0.5)
+        uvs[part_idx] = corners.reshape(-1, 2).astype(np.float32)
+
+    px_per_m = float(texture_size * np.sqrt(total_uv_area / total_world_area)) if total_world_area > 0 else 0.0
+    chart_count = int(getattr(atlas, "chart_count", len(non_empty)))
+    return uvs, dict(
+        chart_count=chart_count,
+        px_per_meter=px_per_m,
+        atlas_fill_ratio=float(total_uv_area),
+        packer="xatlas",
+    )
+
+
+def pack_uv_atlas(parts, *, texture_size=2048, gutter_px=4, method="ortho"):
+    """Return corner UV arrays in face order and measured packing statistics.
+
+    method: 'ortho' (deterministic 6-axis orthographic shelf packer, default),
+            'xatlas' (require optional xatlas parameterization for 70%+ fill efficiency),
+            'auto' (use xatlas when installed, else fall back to 'ortho').
+    """
     if texture_size <= 0 or gutter_px < 0:
         raise ValueError("Expected a positive atlas size and nonnegative gutter")
+    if method not in ("ortho", "xatlas", "auto"):
+        raise ValueError(f"Unknown UV packing method: {method!r}")
+    if method in ("xatlas", "auto"):
+        try:
+            return _pack_uv_xatlas(parts, texture_size=texture_size, gutter_px=gutter_px)
+        except ImportError:
+            if method == "xatlas":
+                raise RuntimeError("method='xatlas' requires the optional 'xatlas' package (pip install xatlas)")
     uvs = [np.empty((len(p.faces), 3, 2), dtype=np.float32) for p in parts]
     isolated = [set() for _ in parts]
     while True:
@@ -472,6 +538,7 @@ def rebake_glb_parts(
     exposure_align=True,
     inpaint_unbaked=True,
     crease_deg=50.0,
+    uv_packer="auto",
 ):
     """Project calibrated HD capture photography onto upgraded low-poly parts inside a GLB.
 
@@ -537,7 +604,7 @@ def rebake_glb_parts(
             all_parts[node.index].normals, all_parts[node.index].colors, visual_only=True,
         )
         occluders = [p for idx, p in all_parts.items() if idx != node.index]
-        uvs, packing = pack_uv_atlas([target_part], texture_size=texture_size)
+        uvs, packing = pack_uv_atlas([target_part], texture_size=texture_size, method=uv_packer)
         atlas, bake_stats = bake_atlas(
             [target_part], uvs, source, stamps,
             texture_size=texture_size, max_views=max_views, packing=packing,

@@ -462,7 +462,7 @@ def room_readme(marks, repair, material_note, parts, command=(), room_label="Pla
 def export(mesh, route, source: CaptureSource, selection, output, *, template, repair=False,
            overlay=None, room_prefix=None, command=(), seed_material=None, view_aliases=None,
            room_label="PlayLatch room", textured=False, texture_size=2048,
-           exposure_align=False, inpaint_unbaked=False):
+           exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
     """Publish an in-memory mesh and calibrated route using caller-supplied Godot templates.
 
     route contains time, world_to_cam, k, size and fit_stamps. Only fit_stamps
@@ -521,7 +521,7 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
         if textured:
             from .texture_bake import bake_atlas, pack_uv_atlas
 
-            uvs, packing = pack_uv_atlas(parts, texture_size=texture_size)
+            uvs, packing = pack_uv_atlas(parts, texture_size=texture_size, method=uv_packer)
             atlas, bake_stats = bake_atlas(
                 parts, uvs, source, route["fit_stamps"],
                 texture_size=texture_size, packing=packing,

@@ -491,6 +491,23 @@ class TextureTests(unittest.TestCase):
         self.assertGreater(plain_err, 80.0)
         self.assertLess(inp_err, 5.0)
 
+    def test_xatlas_uv_packer_bakes_cleanly(self):
+        try:
+            import xatlas  # noqa: F401
+        except ImportError:
+            self.skipTest("Optional xatlas unavailable")
+        part = wall()
+        uvs, stats = pack_uv_atlas([part], texture_size=136, method="xatlas")
+        self.assertEqual(stats["packer"], "xatlas")
+        self.assertGreater(stats["atlas_fill_ratio"], 0.40)
+        self.assertTrue(((uvs[0] >= 0.0) & (uvs[0] <= 1.0)).all())
+        rgb = np.full((160, 160, 3), [190, 140, 90], dtype=np.uint8)
+        view = ViewObservation(0, (160, 160), K, np.eye(4), rgb, np.full((160, 160), 2.0))
+        atlas, bake_stats = bake_atlas([part], uvs, InMemoryCaptureSource([view]), [0],
+                                       texture_size=136, packing=stats)
+        self.assertGreater(bake_stats["baked_texels"], 5000)
+        np.testing.assert_allclose(atlas.mean(axis=(0, 1)), [190, 140, 90], atol=2.0)
+
 
 RUNTIME_PROBE = '''extends SceneTree
 

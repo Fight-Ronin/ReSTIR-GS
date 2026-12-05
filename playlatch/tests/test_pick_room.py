@@ -270,6 +270,15 @@ class PickerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capture must match"):
             self.session.preview_selection(dict(capture="other"))
 
+    def test_wand_multiview_mode_in_picker_session(self):
+        # Verify the browser /api/wand endpoint supports mode='multiview' (1-click 3D auto-select)
+        # and returns a valid outline + multi-view voting stats + saved RGBA cutout.
+        res = self.session.wand_outline(0.0, 26, 25, mode="multiview", name="Desk")
+        self.assertEqual(res["mode"], "multiview")
+        self.assertGreaterEqual(len(res["outline"]), 3)
+        self.assertGreaterEqual(res["views_voted"], 1)
+        self.assertTrue(res["cutout_path"] and Path(res["cutout_path"]).is_file())
+
 
 class FrozenPickerTests(unittest.TestCase):
     def check_wand(self, request, session, mark, mode, x, y):

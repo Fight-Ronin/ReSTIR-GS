@@ -734,6 +734,77 @@ class RoomUpgradeTests(unittest.TestCase):
         out_nodes = mesh_nodes(*load_glb(v2), tf)
         self.assertEqual(len(out_nodes[0].triangles), len(self.floor_tris) + len(far_wall))
 
+    def test_heal_footprint_shadows_lifts_dark_contact_shadow_under_upgraded_part(self):
+        from playlatch.core import room_export, texture_bake
+
+        source, selection, tf, _, table = self.canonical_table_fixture()
+        # Subdivide the floor around the table center (1.6, 0.7) at z=-0.75 into a grid of triangles
+        # so shadow footprint triangles and surrounding reference ring triangles are distinct.
+        gx = np.linspace(0.0, 3.2, 17)
+        gy = np.linspace(-0.9, 2.3, 17)
+        verts, faces = [], []
+        for y in gy:
+            for x in gx:
+                verts.append([x, y, -0.75])
+        verts = np.asarray(verts, float)
+        for iy in range(16):
+            for ix in range(16):
+                a = iy * 17 + ix
+                faces.append([a, a + 1, a + 18])
+                faces.append([a, a + 18, a + 17])
+        faces = np.asarray(faces, int)
+        shell_part = room_export.MeshPart("RoomShell", verts, faces, np.tile([0.0, 0.0, 1.0], (len(faces), 1)),
+                                          np.full((len(faces), 3), 200, np.uint8))
+        slab = room_upgrade._make_box_local(np.array([1.6, 0.7]), 1.8, 0.9, *np.eye(2), -0.04, 0.0)
+        s_verts = slab.reshape(-1, 3)
+        s_faces = np.arange(len(s_verts)).reshape(-1, 3)
+        tab_part = room_export.MeshPart("Table", s_verts, s_faces, np.tile([0.0, 0.0, 1.0], (len(s_faces), 1)),
+                                        np.full((len(s_faces), 3), 200, np.uint8))
+        uvs, _ = texture_bake.pack_uv_atlas([shell_part, tab_part], texture_size=256)
+        # Paint bright warm floor [200, 190, 175] everywhere, with a dark contact shadow [95, 90, 82]
+        # right under the table footprint in the UV atlas!
+        atlas = np.full((256, 256, 3), [200, 190, 175], dtype=np.uint8)
+        sh_uv = uvs[0].reshape(-1, 3, 2)
+        cent_xy = verts[faces].mean(axis=1)[:, :2]
+        under = (np.abs(cent_xy[:, 0] - 1.6) <= 0.85) & (np.abs(cent_xy[:, 1] - 0.7) <= 0.42)
+        for uv_tri in sh_uv[under]:
+            pts = np.rint(uv_tri * 255).astype(np.int32)
+            cv2.fillPoly(atlas, [pts], (95, 90, 82))
+        v1 = self.work / "v1_shadowed.glb"
+        room_export.write_mesh(v1, [shell_part, tab_part], tf, atlas_rgb=atlas, uv_per_part=uvs)
+
+        v2 = self.work / "v2_delighted.glb"
+        report = room_upgrade.upgrade_room(v1, selection, source, v2, heal_floor=False, heal_shadows=True)
+        self.assertEqual(report["upgraded_parts"], ["Table"])
+        self.assertGreater(report["healed_shadow_texels"], 100)
+        out_doc, out_bin = load_glb(v2)
+        bv = out_doc["bufferViews"][out_doc["images"][0]["bufferView"]]
+        healed_atlas = np.asarray(Image.open(BytesIO(out_bin[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]])))
+        # Measure luminance inside the previously shadowed footprint: it must rise significantly!
+        mask = np.zeros((256, 256), np.uint8)
+        for uv_tri in sh_uv[under]:
+            cv2.fillPoly(mask, [np.rint(uv_tri * 255).astype(np.int32)], 1)
+        self.assertGreater(float(healed_atlas[mask > 0].mean()), float(atlas[mask > 0].mean()) + 40.0)
+
+    def test_estimate_local_floor_ignores_elevated_rim_fragments(self):
+        # Wide floor at z=-1.48 plus a small leftover cushion-rim fragment at z=-1.32.
+        # Volumetric allow_contact grounding must pick the dominant surrounding floor (-1.48),
+        # not the tiny elevated rim at z_low (-1.32).
+        floor_quad = np.array([
+            [[-1.0, -1.0, -1.48], [1.0, -1.0, -1.48], [1.0, 1.0, -1.48]],
+            [[-1.0, -1.0, -1.48], [1.0, 1.0, -1.48], [-1.0, 1.0, -1.48]],
+        ], dtype=float)
+        rim_quad = np.array([
+            [[-0.08, -0.08, -1.32], [0.08, -0.08, -1.32], [0.08, 0.08, -1.32]],
+            [[-0.08, -0.08, -1.32], [0.08, 0.08, -1.32], [-0.08, 0.08, -1.32]],
+        ], dtype=float)
+        shell_local = np.vstack((floor_quad, rim_quad)).reshape(-1, 3)
+        est = room_upgrade._estimate_local_floor(
+            shell_local, np.array([0.0, 0.0]), 0.62, z_low=-1.32, allow_contact=True
+        )
+        self.assertIsNotNone(est)
+        self.assertAlmostEqual(est, -1.48, places=2)
+
 
 class CapturedPbrUpgradeTests(unittest.TestCase):
     def test_textured_revision_in_godot(self):

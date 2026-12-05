@@ -309,14 +309,30 @@ def _estimate_local_floor(shell_local, center_xy, lateral_span, z_low, *, allow_
     dist = np.linalg.norm(shell_local[:, :2] - center_xy, axis=1)
     nearby = dist < max(0.9, 0.9 * lateral_span)
     if allow_contact:
-        # Volumetric references may already include the base. Use local horizontal
-        # shell faces to distinguish a supporting surface from a band of wall vertices.
-        a, b, c = shell_local.reshape(-1, 3, 3).transpose(1, 0, 2)
+        # Volumetric references may already include or hover slightly above the base (e.g.
+        # partial-leg furniture scans). Pick the dominant (largest-area) horizontal shell
+        # plane in [z_low - 0.35, z_low + 0.08] so leftover rim fragments cannot override
+        # the surrounding floor plane.
+        tris = shell_local.reshape(-1, 3, 3)
+        a, b, c = tris.transpose(1, 0, 2)
         normals = np.cross(b - a, c - a)
-        horizontal = abs(normals[:, 2]) > .9 * np.linalg.norm(normals, axis=1)
-        contact = nearby & horizontal.repeat(3) & (abs(shell_local[:, 2] - z_low) <= .08)
-        if contact.sum() >= 3:
-            return float(np.median(shell_local[contact, 2]))
+        areas = 0.5 * np.linalg.norm(normals, axis=1)
+        horizontal = (areas > 1e-6) & (np.abs(normals[:, 2]) > 0.9 * (2.0 * areas))
+        tri_center = tris.mean(axis=1)
+        tri_near = np.linalg.norm(tri_center[:, :2] - center_xy, axis=1) < max(1.1, 1.1 * lateral_span)
+        band = horizontal & tri_near & (tri_center[:, 2] >= z_low - 0.35) & (tri_center[:, 2] <= z_low + 0.08)
+        if band.any():
+            bz = tri_center[band, 2]
+            ba = areas[band]
+            # Find the height with maximum horizontal surface area within +-0.035m.
+            best_z, best_area = float(bz[0]), -1.0
+            for zc in np.unique(np.round(bz, 2)):
+                in_plane = np.abs(bz - zc) <= 0.035
+                a_sum = float(ba[in_plane].sum())
+                if a_sum > best_area:
+                    best_area = a_sum
+                    best_z = float(np.median(bz[in_plane]))
+            return best_z
     near = shell_local[nearby]
     below = near[(near[:, 2] < z_low - 0.35) & (near[:, 2] > z_low - 1.25)]
     if len(below) < 25:
@@ -781,6 +797,123 @@ def _carve_shell_leftovers(out_doc, out_binary, shell_node, upgraded_3d_tris, ca
             prim["indices"] = append_array(out_doc, out_binary, kept, "SCALAR", 5125, 34963)
             carved_total += n_drop
     return carved_total
+
+
+def _heal_footprint_shadows(out_doc, out_binary, shell_node, floor_standing_tris, capture_to_gltf):
+    """Lift baked dark contact shadows inside carved furniture footprints on RoomShell's UV atlas.
+
+    Uses multiplicative low-frequency luminance normalization against the surrounding floor ring
+    so real carpet/wood grain is preserved while dark ghost shadows disappear when parts move.
+    """
+    if not floor_standing_tris or shell_node is None:
+        return 0
+    shell_mesh_idx = out_doc["nodes"][shell_node.index]["mesh"]
+    prim = out_doc["meshes"][shell_mesh_idx]["primitives"][0]
+    mat_idx = prim.get("material")
+    if mat_idx is None or "TEXCOORD_0" not in prim.get("attributes", {}):
+        return 0
+    pbr = out_doc.get("materials", [])[mat_idx].get("pbrMetallicRoughness", {})
+    tex_info = pbr.get("baseColorTexture")
+    if not tex_info:
+        return 0
+    img_idx = out_doc["textures"][tex_info["index"]]["source"]
+    img_meta = out_doc["images"][img_idx]
+    if "bufferView" not in img_meta:
+        return 0
+    bv = out_doc["bufferViews"][img_meta["bufferView"]]
+    raw_img = bytes(out_binary[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]])
+    from io import BytesIO
+    atlas = np.asarray(Image.open(BytesIO(raw_img)).convert("RGB"))
+    h, w = atlas.shape[:2]
+
+    basis = _up_basis(capture_to_gltf)
+    tf = np.asarray(capture_to_gltf, float)
+    inv_tf = np.linalg.inv(tf)
+    world_mats = {}
+
+    def _walk(idx, parent):
+        w_m = parent @ _transform(out_doc["nodes"][idx])
+        world_mats[idx] = w_m
+        for ch in out_doc["nodes"][idx].get("children", []):
+            _walk(ch, w_m)
+
+    for root in out_doc["scenes"][out_doc.get("scene", 0)].get("nodes", []):
+        _walk(root, np.eye(4))
+    shell_to_cap = inv_tf @ world_mats[shell_node.index]
+
+    pos_local = _candidate_array(out_doc, out_binary, prim["attributes"]["POSITION"])
+    uv_all = _candidate_array(out_doc, out_binary, prim["attributes"]["TEXCOORD_0"])
+    pos_cap = pos_local @ shell_to_cap[:3, :3].T + shell_to_cap[:3, 3]
+    if "indices" in prim:
+        faces = _candidate_array(out_doc, out_binary, prim["indices"]).ravel().astype(np.int64).reshape(-1, 3)
+    else:
+        faces = np.arange(len(pos_cap), dtype=np.int64).reshape(-1, 3)
+    if not len(faces):
+        return 0
+
+    tris_cap = pos_cap[faces]
+    cent_loc = _to_local(tris_cap.mean(axis=1), basis)
+    fn_cap = np.cross(tris_cap[:, 1] - tris_cap[:, 0], tris_cap[:, 2] - tris_cap[:, 0])
+    fn_cap /= np.maximum(np.linalg.norm(fn_cap, axis=1, keepdims=True), 1e-20)
+    is_horiz = np.abs(fn_cap @ basis[2]) >= 0.80
+    uv_px = np.rint(np.stack((uv_all[faces, 0] * (w - 1), uv_all[faces, 1] * (h - 1)), axis=-1)).astype(np.int32)
+
+    lin = srgb_to_linear(atlas).astype(np.float32)
+    lum = 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
+    healed_px = 0
+    sigma_low = max(4.0, h / 160.0)
+    sigma_edge = max(3.0, h / 256.0)
+
+    for cand_tris in floor_standing_tris:
+        c_loc = _to_local(cand_tris.reshape(-1, 3), basis)
+        z_floor = float(np.percentile(c_loc[:, 2], 1))
+        obb_c, obb_w, obb_h, ax_x, ax_y = _fit_obb_2d(c_loc[:, :2])
+        floor_mask = is_horiz & (np.abs(cent_loc[:, 2] - z_floor) <= 0.06)
+        f_ids = np.flatnonzero(floor_mask)
+        if len(f_ids) < 8:
+            continue
+        rel = cent_loc[f_ids, :2] - obb_c
+        u = np.abs(rel @ ax_x)
+        v = np.abs(rel @ ax_y)
+        in_shadow = (u <= 0.5 * obb_w + 0.08) & (v <= 0.5 * obb_h + 0.08)
+        in_ring = ((u <= 0.5 * obb_w + 0.45) & (v <= 0.5 * obb_h + 0.45)
+                   & ~((u <= 0.5 * obb_w + 0.12) & (v <= 0.5 * obb_h + 0.12)))
+        if not in_shadow.any() or not in_ring.any():
+            continue
+        sh_mask = np.zeros((h, w), np.uint8)
+        rf_mask = np.zeros((h, w), np.uint8)
+        for fi in f_ids[in_shadow]:
+            cv2.fillPoly(sh_mask, [uv_px[fi]], 1)
+        for fi in f_ids[in_ring]:
+            cv2.fillPoly(rf_mask, [uv_px[fi]], 1)
+        sh_bool = sh_mask > 0
+        rf_bool = (rf_mask > 0) & ~sh_bool
+        if int(sh_bool.sum()) < 20 or int(rf_bool.sum()) < 40:
+            continue
+        ref_rgb = np.median(lin[rf_bool], axis=0)
+        y_ref = float(0.2126 * ref_rgb[0] + 0.7152 * ref_rgb[1] + 0.0722 * ref_rgb[2])
+        if y_ref <= 0.03:
+            continue
+        y_low = cv2.GaussianBlur(lum, (0, 0), sigmaX=sigma_low)
+        darker = sh_bool & (y_low < 0.94 * y_ref)
+        if not darker.any():
+            continue
+        raw_gain = np.where(darker, np.clip(y_ref / np.maximum(y_low, 0.04), 1.0, 2.5), 1.0).astype(np.float32)
+        alpha = cv2.GaussianBlur(sh_mask.astype(np.float32), (0, 0), sigmaX=sigma_edge) * sh_bool
+        gain = 1.0 + alpha * (raw_gain - 1.0)
+        lin = np.clip(lin * gain[..., None], 0.0, 1.0)
+        lum = 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
+        healed_px += int(darker.sum())
+
+    if healed_px == 0:
+        return 0
+    srgb = np.where(lin <= 0.0031308, 12.92 * lin, 1.055 * np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.4) - 0.055)
+    out_img = np.rint(np.clip(srgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    buf = BytesIO()
+    Image.fromarray(out_img, mode="RGB").save(buf, format="PNG")
+    new_bv = append_bytes(out_doc, out_binary, buf.getvalue())
+    out_doc["images"][img_idx]["bufferView"] = new_bv
+    return healed_px
 
 
 def _heal_floor_under_part(shell_node, upgraded_tris_capture, capture_to_gltf):
@@ -1315,6 +1448,7 @@ def upgrade_room(
     *,
     part_names=None,
     heal_floor=False,
+    heal_shadows=False,
     extra_candidates=None,
     capture_to_gltf=None,
     overlay=None,
@@ -1364,6 +1498,7 @@ def upgrade_room(
     part_reports = []
     upgraded_names = set()
     upgraded_3d_tris = []
+    floor_standing_tris = []
     floor_patches_tris = []
     floor_colors = []
 
@@ -1434,6 +1569,8 @@ def upgrade_room(
             upgraded_names.add(name)
             if winner_cand.is_completed_3d:
                 upgraded_3d_tris.append(winner_cand.triangles)
+            if winner_cand.is_floor_standing:
+                floor_standing_tris.append(winner_cand.triangles)
             if heal_floor and winner_cand.is_floor_standing and shell_node is not None:
                 patch = _heal_floor_under_part(shell_node, winner_cand.triangles, transform)
                 floor_patches_tris.append(patch)
@@ -1451,6 +1588,10 @@ def upgrade_room(
 
     carved_shell_faces = _carve_shell_leftovers(
         out_doc, out_binary, shell_node, upgraded_3d_tris, transform
+    )
+    healed_shadow_texels = (
+        _heal_footprint_shadows(out_doc, out_binary, shell_node, floor_standing_tris, transform)
+        if heal_shadows else 0
     )
 
     healed_floor_faces = 0
@@ -1481,6 +1622,7 @@ def upgrade_room(
         v2_sha256=digest(output_glb),
         upgraded_parts=sorted(upgraded_names),
         carved_shell_faces=carved_shell_faces,
+        healed_shadow_texels=healed_shadow_texels,
         healed_floor_faces=healed_floor_faces,
         elapsed_s=round(perf_counter() - t0, 3),
         parts=part_reports,

@@ -53,6 +53,8 @@ def export_room(args):
         texture_options["exposure_align"] = True
     if args.inpaint_unbaked:
         texture_options["inpaint_unbaked"] = True
+    if args.uv_packer != "ortho":
+        texture_options["uv_packer"] = args.uv_packer
     result = args.adapter.export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
                                  selection=args.selection, overlay=args.overlay, **texture_options)
     print(json.dumps(result, indent=2))
@@ -244,6 +246,8 @@ def upgrade_room_cmd(args):
         part_names=args.parts, heal_floor=args.heal_floor,
         extra_candidates=extra or None, overlay=args.overlay,
     )
+    if args.heal_shadows:
+        kwargs["heal_shadows"] = True
     if args.diagnose is not None:
         kwargs["diagnose_dir"] = args.diagnose
     result = args.adapter.upgrade_room(args.v1_glb, args.selection, args.raw_dir, args.output_glb, **kwargs)
@@ -433,6 +437,8 @@ def main(argv=None):
                       help="Align per-view exposure gains and blend in linear light during texture baking")
     room.add_argument("--inpaint-unbaked", action="store_true",
                       help="Harmonically diffuse baked colors across unobserved texels inside valid UV charts")
+    room.add_argument("--uv-packer", choices=("ortho", "xatlas", "auto"), default="ortho",
+                      help="UV atlas packer: ortho (default), xatlas (high fill efficiency), or auto")
     room.add_argument("--selection", type=Path, metavar="PATH", help="Use this selection file")
     room.add_argument("--overlay", type=Path, metavar="PATH",
                       help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
@@ -478,6 +484,8 @@ def main(argv=None):
                          help="External GLB candidate for a part (repeatable)")
     upgrade.add_argument("--heal-floor", action="store_true",
                          help="Add walkable floor patches beneath floor-standing upgraded parts")
+    upgrade.add_argument("--heal-shadows", action="store_true",
+                         help="Lift baked dark contact shadows under upgraded floor-standing footprints in RoomShell's atlas")
     upgrade.add_argument("--overlay", type=Path, metavar="PATH",
                          help="Save a multi-view depth/free-space verification overlay PNG")
     upgrade.add_argument("--diagnose", type=Path, metavar="DIR",
