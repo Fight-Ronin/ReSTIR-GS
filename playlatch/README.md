@@ -15,13 +15,16 @@ python -m playlatch score "$raw" "$work/frozen"
 python -m playlatch pick-room "$work/frozen" "$raw" "$marks" --capture-id 41069021
 python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
     --selection "$marks" --repair --overlay "$work/fit.jpg"
+python -m playlatch open-room "$work/room"
 ```
 
 `pick-room` opens the local editor and prints its URL. Browse fit frames, inspect depth gaps in pink, and use the high-risk frame labels to find views near risky review intervals. Add a part, click its outline, and draw any exclusions. Parts claim triangles in list order. For a planar patch, drag a box over the same surface in each contributing frame. **Preview** shows the fitted geometry over the source pixels. **Save selection.json** validates the marks and displays the export command. Press Ctrl-C in the terminal to end the session. Reopening the same selection file restores it for editing.
 
 For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
 
-`freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Open the exported `room/project.godot` in Godot to walk the room. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
+`freeze` records fit-only geometry, held-out route predictions and input hashes in a fresh directory. `score` verifies the hashes and writes `score.json`, `truth.npz` and the visual comparison `route-check.jpg`. Re-exporting to the same room updates its generated geometry and preserves authored scenes and materials. [Room controls and embedding](../examples/arkit_room/README.md)
+
+`python -m playlatch open-room ROOM_DIR [--godot PATH] [--editor] [--import-only]` runs Godot's `--headless --import` before opening the preview. This builds the import cache for new `.glb` files and avoids the “No loader found” error on first launch after export or revision. Use `--editor` to author the room in Godot or `--import-only` to prepare the cache and exit. The command checks `--godot`, the `GODOT` environment variable, the checkout's `outputs/tools/Godot.app/Contents/MacOS/Godot`, then `godot` on `PATH`.
 
 To transfer an edit, supply the original and revised GLB paths and a JSON object keyed by selected part name. The resulting manifest records the recipient node indices, matching evidence, and any required confirmation.
 
@@ -51,6 +54,7 @@ To override calibration, place `intrinsics.json` beside the indices. It accepts 
 
 ```sh
 python -m playlatch revise-room "$work/room" "$v2_glb" "$marks" "$raw" --edits "$edits_json"
+python -m playlatch open-room "$work/room"
 ```
 
 The edit file maps source selection names to changes. This example colors the tabletop cyan and moves it half a metre along the positive X axis.

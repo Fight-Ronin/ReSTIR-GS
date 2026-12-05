@@ -7,12 +7,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from playlatch.cli import main
 
 
 ROOT = Path(__file__).resolve().parents[2]
+GODOT = ROOT / "outputs/tools/Godot.app/Contents/MacOS/Godot"
+CAPTURE = ROOT / "outputs/playlatch/route-trial/41069021"
 
 
 class CliTests(unittest.TestCase):
@@ -21,7 +23,8 @@ class CliTests(unittest.TestCase):
         (self.raw / "lowres_wide.zip").touch()
 
     def test_help_without_site_packages(self):
-        commands = ["smoke", "freeze", "score", "pick-room", "export-room", "check-room", "transfer-room", "revise-room"]
+        commands = ["smoke", "freeze", "score", "pick-room", "export-room", "open-room",
+                    "check-room", "transfer-room", "revise-room"]
         for args in [[], *([name] for name in commands)]:
             with self.subTest(args=args):
                 run = subprocess.run(
@@ -139,6 +142,85 @@ class CliTests(unittest.TestCase):
             export.assert_called_with(*paths, repair=True, selection=Path("marks.json"), overlay=None)
             main([*args, "--repair", "--selection", "marks.json", "--overlay", "fit.jpg"])
         export.assert_called_with(*paths, repair=True, selection=Path("marks.json"), overlay=Path("fit.jpg"))
+
+    def test_open_room(self):
+        room = self.raw / "exported room"
+        room.mkdir()
+        for name in ("project.godot", "room.tscn"):
+            (room / name).touch()
+        binary = sys.executable
+        args = ["open-room", str(room), "--godot", binary]
+        project = ["--path", str(room)]
+        headless = call([binary, "--headless", "--import", *project])
+        preview = call([binary, *project])
+        editor = call([binary, "--editor", *project])
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            for flags, expected in [
+                ([], [headless, preview]),
+                (["--editor"], [headless, editor]),
+                (["--import-only"], [headless]),
+                (["--editor", "--import-only"], [headless]),
+            ]:
+                with self.subTest(flags=flags):
+                    self.assertEqual(main([*args, *flags]), 0)
+                    self.assertEqual(run.call_args_list, expected)
+                    run.reset_mock()
+            run.return_value.returncode = 7
+            self.assertEqual(main(args), 7)
+            self.assertEqual(run.call_args_list, [headless])
+
+    def test_open_room_invalid_inputs(self):
+        room = self.raw
+        args = ["open-room", str(room), "--godot", str(room / "missing-godot")]
+        with patch("subprocess.run") as run:
+            for missing in ("project.godot", "room.tscn"):
+                with self.subTest(missing=missing), redirect_stderr(StringIO()) as err:
+                    self.assertNotEqual(main(args), 0)
+                    self.assertIn(missing, err.getvalue())
+                    (room / missing).touch()
+            with patch.dict(os.environ, GODOT=sys.executable), redirect_stderr(StringIO()) as err:
+                self.assertNotEqual(main(args), 0)
+                self.assertIn("--godot", err.getvalue())
+                self.assertIn(args[-1], err.getvalue())
+            run.assert_not_called()
+
+    def test_open_room_godot_lookup(self):
+        from playlatch.cli import godot_executable
+
+        local = self.raw / "Godot"
+        local.touch(mode=0o755)
+        with (
+            patch("playlatch.cli.LOCAL_GODOT", local),
+            patch.dict(os.environ, GODOT=sys.executable),
+            patch("shutil.which", return_value="/bin/godot") as which,
+        ):
+            self.assertEqual(godot_executable(str(local)), str(local))
+            self.assertEqual(godot_executable(None), sys.executable)
+            del os.environ["GODOT"]
+            self.assertEqual(godot_executable(None), str(local))
+            which.assert_not_called()
+            local.unlink()
+            self.assertEqual(godot_executable(None), "/bin/godot")
+            which.assert_called_once_with("godot")
+            which.return_value = None
+            with self.assertRaisesRegex(ValueError, "Godot executable not found"):
+                godot_executable(None)
+
+    @unittest.skipUnless(GODOT.is_file() and (CAPTURE / "first").is_dir(), "needs local Godot and capture 41069021")
+    def test_open_room_real_import(self):
+        with TemporaryDirectory() as tmp:
+            room = Path(tmp) / "exported room"
+            env = dict(os.environ, HOME=tmp)
+            env.pop("GODOT", None)
+            for args in (
+                ["export-room", CAPTURE / "first", CAPTURE / "raw", room],
+                ["open-room", room, "--import-only"],
+            ):
+                result = subprocess.run([sys.executable, "-m", "playlatch", *args], cwd=ROOT,
+                                        env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            imported = room / ".godot" / "imported"
+            self.assertTrue(any(imported.glob("room-*.glb-*.scn")), result.stdout + result.stderr)
 
     def test_revise_room(self):
         revise = self.enterContext(patch("playlatch.adapters.arkitscenes.revise_room", autospec=True))

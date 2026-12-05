@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 from scipy.stats import spearmanr
 from scipy.ndimage import binary_dilation
 
+from . import surface_completion
 from .capture import CaptureSource, ViewObservation, backproject
 from .glb import digest
 from .visibility import depth_buffer
@@ -42,7 +43,7 @@ def check_reprojection(first: ViewObservation, second: ViewObservation, *, stric
     return result
 
 
-def _marching_tetrahedra(field, known):
+def _marching_tetrahedra(field, known, filled=None):
     """Triangulate the zero level set inside fully observed cubes using NumPy."""
     cells = np.lib.stride_tricks.sliding_window_view(field, (2, 2, 2))
     measured = np.lib.stride_tricks.sliding_window_view(known, (2, 2, 2))
@@ -50,6 +51,12 @@ def _marching_tetrahedra(field, known):
     crossing = measured.all(axis=axes) & (cells.min(axis=axes) < 0) & (cells.max(axis=axes) >= 0)
     starts = np.argwhere(crossing)
     batches = []
+    flags = []
+    if filled is not None:
+        # Eligibility depends on all eight corners, even for an exact zero on
+        # a shared cell face. Carry the generating cell through triangulation.
+        footprints = np.lib.stride_tricks.sliding_window_view(filled, (2, 2, 2))
+        synthesized = footprints[crossing].any(axis=(1, 2, 3))
     unit = np.eye(3, dtype=int)
     # The six tetrahedra share the cube's main diagonal. Adjacent cubes use
     # identical face diagonals, so intersections agree across cell boundaries.
@@ -84,30 +91,43 @@ def _marching_tetrahedra(field, known):
                 area = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]) @ toward_free
                 tri[area < 0] = tri[area < 0, ::-1]
                 batches.append(tri[area != 0])
+                if filled is not None:
+                    flags.append(synthesized[active][area != 0])
     if not batches:
-        return np.empty((0, 3)), np.empty((0, 3), dtype=int)
+        mesh = np.empty((0, 3)), np.empty((0, 3), dtype=int)
+        return mesh if filled is None else (*mesh, np.empty(0, bool))
     vertices, indices = np.unique(np.concatenate(batches).reshape(-1, 3), axis=0, return_inverse=True)
-    return vertices, indices.reshape(-1, 3)
+    mesh = vertices, indices.reshape(-1, 3)
+    return mesh if filled is None else (*mesh, np.concatenate(flags))
 
 
-def _marching_cubes(field, known):
+def _marching_cubes(field, known, filled=None):
     from skimage.measure import marching_cubes
 
     vertices, faces, _, _ = marching_cubes(field, 0, allow_degenerate=False)
     cell = np.floor(vertices[faces].mean(axis=1)).astype(int)
     cell = np.clip(cell, 0, np.array(field.shape) - 2)
     safe = np.ones(len(faces), bool)
+    if filled is not None:
+        synthesized = np.zeros(len(faces), bool)
     for delta in np.ndindex(2, 2, 2):
-        safe &= known[tuple((cell + delta).T)]
-    return vertices, faces[safe]
+        corner = tuple((cell + delta).T)
+        safe &= known[corner]
+        if filled is not None:
+            synthesized |= filled[corner]
+    mesh = vertices, faces[safe]
+    return mesh if filled is None else (*mesh, synthesized[safe])
 
 
-def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra"):
+def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
+               complete_holes=False, smooth_iters=0, return_provenance=False):
     """Fuse metric observations into indexed triangles.
 
     The NumPy tetrahedra extractor requires only the base environment. The
     cubes extractor uses scikit-image to reproduce historical frozen meshes.
     Both operate on the same signed distances and eight-corner support mask.
+    With provenance, the third result records pre-smoothing cell support for
+    each face. Smoothing may move measured vertices as well as synthesized ones.
     """
     if method not in ("tetrahedra", "cubes"):
         raise ValueError("Expected a tetrahedra or cubes isosurface method")
@@ -131,7 +151,16 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra"):
     active[tuple(ijk.T)] = True
     # Work only near observed surfaces. Unknown cells cannot contribute an isosurface.
     active = binary_dilation(active, structure=np.ones((3, 3, 3)), iterations=4)
-    coords = np.array(active.nonzero()).T
+    track_space = complete_holes or return_provenance
+    if track_space:
+        # Include every possible three-voxel extension candidate in ray tests.
+        # The legacy integration domain stays fixed for measured geometry.
+        domain = binary_dilation(active, iterations=3, structure=np.ones((3, 3, 3)))
+        coords = np.array(domain.nonzero()).T
+        integrate = active[tuple(coords.T)]
+        free_count = np.zeros(len(coords), np.int32)
+    else:
+        coords = np.array(active.nonzero()).T
     grid = np.ascontiguousarray(coords*voxel+origin, dtype="f4")
     total = np.zeros(len(grid), "f4")
     count = np.zeros(len(grid), "f4")
@@ -146,6 +175,9 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra"):
         observed = depth[v[ids], u[ids]]
         sdf = observed-z[ids]
         valid = (observed > 0) & (sdf >= -trunc)
+        if track_space:
+            free_count[ids[(observed > 0) & (sdf > trunc)]] += 1
+            valid &= integrate[ids]
         ids = ids[valid]
         total[ids] += np.minimum(sdf[valid]/trunc, 1)
         count[ids] += 1
@@ -157,14 +189,39 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra"):
     if not np.any(field < 0):
         raise ValueError("Insufficient overlapping depth to reconstruct a surface")
     extract = _marching_tetrahedra if method == "tetrahedra" else _marching_cubes
-    vertices, faces = extract(field, known)
+    filled = None
+    if track_space:
+        # The legacy count also integrates saturated +1 air votes. Separate
+        # actual truncation-band support before classifying confirmed air.
+        near_support = integrate & (count - free_count >= min_observations)
+        free_space = np.zeros_like(known)
+        free_space[tuple(coords.T)] = ~near_support & (free_count >= min_observations)
+        measured = known & ~free_space
+        if complete_holes:
+            # Preserve every legacy observed corner as a clamp, including
+            # mixed near/far evidence. Confirmed air cannot anchor extension.
+            field, extended, filled = surface_completion.complete_tsdf(field, measured, free_space)
+            known |= extended
+    if return_provenance and filled is not None:
+        vertices, faces, synthesized = extract(field, known, filled)
+    else:
+        vertices, faces = extract(field, known)
     if not len(faces):
         raise ValueError("No triangles have a fully observed footprint")
     used, inverse = np.unique(faces, return_inverse=True)
-    return vertices[used]*voxel+origin, inverse.reshape(-1, 3).astype("i4")
+    vertices, faces = vertices[used]*voxel+origin, inverse.reshape(-1, 3).astype("i4")
+    if smooth_iters:
+        vertices = surface_completion.taubin_smooth(vertices, faces, iterations=smooth_iters)
+    if return_provenance:
+        if filled is None:
+            synthesized = np.zeros(len(faces), bool)
+        provenance = dict(synthesized=synthesized, filled_voxels=0 if filled is None else int(filled.sum()),
+                          free_space_voxels=int(free_space.sum()), measured_voxels=int(measured.sum()))
+        return vertices, faces, provenance
+    return vertices, faces
 
 
-def sample_appearance(vertices, faces, views):
+def _sample_appearance_counts(vertices, faces, views):
     centers = vertices[faces].mean(axis=1)
     rgb_sum = np.zeros((len(faces), 3))
     counts = np.zeros(len(faces), int)
@@ -181,6 +238,11 @@ def sample_appearance(vertices, faces, views):
     color = np.full((len(faces), 3), 150, dtype=np.uint8)
     np.divide(rgb_sum, counts[:, None], where=counts[:, None]>0, out=rgb_sum)
     color[counts>0] = np.rint(rgb_sum[counts>0]).astype("u1")
+    return color, counts
+
+
+def sample_appearance(vertices, faces, views):
+    color, counts = _sample_appearance_counts(vertices, faces, views)
     return color, int((counts == 0).sum())
 
 

@@ -1,15 +1,19 @@
 """Freeze and score a capture route, export a room, or verify a Godot project."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 
 from playlatch.adapters import get_adapter
 
 
-def smoke(args):
-    import os
-    import subprocess
+LOCAL_GODOT = Path(__file__).resolve().parents[1] / "outputs/tools/Godot.app/Contents/MacOS/Godot"
 
+
+def smoke(args):
     env = os.environ.copy()
     if args.python is not None:
         env["PYTHON"] = args.python
@@ -31,6 +35,40 @@ def export_room(args):
     result = args.adapter.export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
                                  selection=args.selection, overlay=args.overlay)
     print(json.dumps(result, indent=2))
+
+
+def godot_executable(override):
+    configured = os.environ.get("GODOT")
+    candidates = [override] if override is not None else [configured, LOCAL_GODOT]
+    for candidate in candidates:
+        if candidate:
+            path = Path(os.path.expanduser(candidate)).absolute()
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+    if override is not None:
+        raise ValueError(f"--godot must point to an executable file: {override}")
+    binary = shutil.which("godot")
+    if binary:
+        return binary
+    raise ValueError("Godot executable not found. Pass --godot PATH, set GODOT, or add godot to PATH.")
+
+
+def open_room(args):
+    for filename in ("project.godot", "room.tscn"):
+        if not (args.room_dir / filename).is_file():
+            print(f"open-room: {args.room_dir} is missing {filename}", file=sys.stderr)
+            return 1
+    try:
+        binary = godot_executable(args.godot)
+        project = ["--path", str(args.room_dir)]
+        result = subprocess.run([binary, "--headless", "--import", *project])
+        if result.returncode or args.import_only:
+            return result.returncode
+        mode = ["--editor"] if args.editor else []
+        return subprocess.run([binary, *mode, *project]).returncode
+    except (ValueError, OSError) as exc:
+        print(f"open-room: {exc}", file=sys.stderr)
+        return 1
 
 
 def pick_room(args):
@@ -111,6 +149,13 @@ def main(argv=None):
     room.add_argument("--overlay", type=Path, metavar="PATH",
                       help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
     room.set_defaults(run=export_room)
+
+    launch = commands.add_parser("open-room", help="Import room assets, then open the Godot preview or editor")
+    launch.add_argument("room_dir", type=Path, metavar="ROOM_DIR")
+    launch.add_argument("--godot", metavar="PATH", help="Path to the Godot executable")
+    launch.add_argument("--editor", action="store_true", help="Open the editor after import")
+    launch.add_argument("--import-only", action="store_true", help="Exit after importing the room assets")
+    launch.set_defaults(run=open_room)
 
     check = commands.add_parser("check-room", help="Verify a room through edit, reopen and re-export")
     check.add_argument("frozen_dir", type=Path)

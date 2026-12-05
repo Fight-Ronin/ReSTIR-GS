@@ -20,7 +20,7 @@ kit=$(mktemp -d)
 python -m playlatch.checks.prepare_wp2c_trial --output "$kit" --verify
 ```
 
-Use Blender 5.3.0 and Godot 4.7.2. If they are app bundles, run their executables directly for the version checks and set `BLENDER` to the Blender executable. The Python check should print `0.26.0 0.2.0`. The distributed kit includes the CLI modules, Godot templates and dependency lists under `runtime/`. On the participant machine, open a terminal in the received kit and run the following before entering the assigned working scene. A moderator using the same machine can reuse the activated environment.
+Use Blender 5.3.0 and Godot 4.7.2. If they are app bundles, run their executables directly for the version checks and set `BLENDER` and `GODOT` to their respective executable paths. The Python check should print `0.26.0 0.2.0`. The distributed kit includes the CLI modules, Godot templates and dependency lists under `runtime/`. On the participant machine, open a terminal in the received kit and run the following before entering the assigned working scene. A moderator using the same machine can reuse the activated environment.
 
 ```sh
 python3.13 -m venv /tmp/wp2c-participant
@@ -56,17 +56,18 @@ Each scene/method cell has three observations. Alternate scenes and give a break
 
    ```sh
    python -m playlatch pick-room first raw participant_selection.json --capture-id "$id"
-   python -m playlatch export-room first raw room --selection participant_selection.json --repair
+   room=room
+   python -m playlatch export-room first raw "$room" --selection participant_selection.json --repair
    ```
 
-3. **Author in Godot for both methods.** Open the working project. In the PlayLatch project edit `room.tscn`. Enable Editable Children where needed. Apply the offset and a saved material override. Add an `Area3D` with a `CollisionShape3D` under the selected table part, offset toward one side. Connect an overlap signal to a visible counter or log. Set collision layers/masks to match a test body or area. Cross the shape once, observe one event, then save and reopen v1. Record the shape location and which side should receive it after splitting. Hand the moderator the authored v1 checkpoint before reimport.
+3. **Author in Godot for both methods.** Open the working project. For PlayLatch, run `python -m playlatch open-room "$room" --editor` and edit `room.tscn`. The command imports the exported GLB before starting the editor. Enable Editable Children where needed. Apply the offset and a saved material override. Add an `Area3D` with a `CollisionShape3D` under the selected table part, offset toward one side. Connect an overlap signal to a visible counter or log. Set collision layers/masks to match a test body or area. Cross the shape once, observe one event, then save and reopen v1. Record the shape location and which side should receive it after splitting. Hand the moderator the authored v1 checkpoint before reimport.
 4. **Revise.** Import the working v1 GLB into Blender and make the revisions specified above. Record the intended recipient nodes before Godot reimport. Keep exports outside the installed project until the test starts. On PlayLatch run the following from the scene directory for each working copy. Set `room` to its authored project and `v2` to the participant's revision file.
 
    ```sh
    python -m playlatch revise-room "$room" "$v2" participant_selection.json raw
    ```
 
-   The default merge result should return exit 1 with `published: false` and a `rejected_overscope` report. Reopen and test the original v1 trigger, position and finish. For the split, expect exit 0 and `matched_split`. Open the running preview. Before pressing **C**, inspect the finish on both pieces, uncommitted displacement and disabled trigger. Press **C** once and test the displacement, collider, and one trigger event on the intended piece. Close the game completely and reopen the same project with the identical GLB. Repeat the checks and record whether a second confirmation was requested. Omit edit overrides to exercise the authored material and transform. The moderator can use `--edits edits.json` for an untimed diagnostic replay.
+   The default merge result should return exit 1 with `published: false` and a `rejected_overscope` report. Run `python -m playlatch open-room "$room"` to preview the active project and test the original v1 trigger, position and finish. For the split, expect exit 0 and `matched_split`. Use the same `open-room` command to import the revised GLB and start the preview. Before pressing **C**, inspect the finish on both pieces, uncommitted displacement and disabled trigger. Press **C** once and test the displacement, collider, and one trigger event on the intended piece. Close the game completely and reopen the same project with the identical GLB. Repeat the checks and record whether a second confirmation was requested. Omit edit overrides to exercise the authored material and transform. The moderator can use `--edits edits.json` for an untimed diagnostic replay.
 
 ## Moderator scoring and decision
 
