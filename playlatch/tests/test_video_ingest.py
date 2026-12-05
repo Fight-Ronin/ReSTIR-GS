@@ -1,0 +1,264 @@
+"""CPU ingestion from encoded video through textured room export."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+import unittest
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from playlatch.adapters import video_ingest as ingest
+from playlatch.adapters.polycam import PolycamSource
+from playlatch.cli import main
+from playlatch.core.glb import load_glb
+
+
+ROOT = Path(__file__).resolve().parents[2]
+REPLICA = ROOT / "outputs/playlatch/replica-room0/images"
+
+
+def synthetic_room(count):
+    """Project independently textured walls, floor and furniture with parallax."""
+    rng = np.random.default_rng(268)
+    surfaces = [
+        [(-4,-2,6), (4,-2,6), (4,2,6), (-4,2,6)],
+        [(-4,2,6), (4,2,6), (4,2,1), (-4,2,1)],
+        [(-4,-2,1), (4,-2,1), (4,-2,6), (-4,-2,6)],
+        [(-4,-2,1), (-4,-2,6), (-4,2,6), (-4,2,1)],
+        [(4,-2,6), (4,-2,1), (4,2,1), (4,2,6)],
+        [(-1.8,.1,3.6), (-.5,.1,3.6), (-.5,2,3.6), (-1.8,2,3.6)],
+        [(.55,-1,4.1), (1.65,-1,4.1), (1.65,.7,4.1), (.55,.7,4.1)],
+    ]
+    textures = []
+    for _ in surfaces:
+        noise = rng.integers(20, 230, (110, 175, 3), dtype=np.uint8)
+        tex = cv2.resize(noise, (700, 440), interpolation=cv2.INTER_CUBIC)
+        for _ in range(90):
+            center = tuple(rng.integers([0, 0], [700, 440]).tolist())
+            color = tuple(rng.integers(0, 256, 3).tolist())
+            cv2.circle(tex, center, int(rng.integers(2, 12)), color, -1, cv2.LINE_AA)
+        textures.append(tex)
+    src = np.float32([[0, 0], [699, 0], [699, 439], [0, 439]])
+    for t in np.linspace(0, 1, count):
+        center = np.array([1.7*(t-.5), .15*np.cos(t*4), .22*np.sin(t*5)])
+        yaw = (t - .5) * -.27
+        c, s = np.cos(yaw), np.sin(yaw)
+        rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        image = np.zeros((384, 640, 3), np.uint8)
+        for surface, tex in zip(surfaces, textures):
+            xyz = (np.array(surface) - center) @ rotation
+            uv = (xyz[:, :2] / xyz[:, 2:3] * 445 + [319.5, 191.5]).astype(np.float32)
+            warp = cv2.getPerspectiveTransform(src, uv)
+            cv2.warpPerspective(tex, warp, (640, 384), dst=image, borderMode=cv2.BORDER_TRANSPARENT)
+        yield image
+
+
+def write_video(path, images, codec, fps=12.):
+    images = iter(images)
+    first = next(images)
+    size = first.shape[1::-1]
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), fps, size)
+    if not writer.isOpened():
+        raise RuntimeError(f"OpenCV could not encode {path.suffix} using {codec}")
+    try:
+        writer.write(first)
+        for image in images:
+            writer.write(image)
+    finally:
+        writer.release()
+
+
+class VideoIngestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(TemporaryDirectory()))
+
+    def cli(self, *args):
+        cmd = [sys.executable, "-m", "playlatch", *map(str, args)]
+        run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=360)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout
+
+    def test_keyframe_blur_rejection(self):
+        rng = np.random.default_rng(11)
+        frames = []
+        for i in range(8):
+            sharp = rng.integers(0, 256, (120, 160, 3), dtype=np.uint8)
+            blurred = cv2.GaussianBlur(sharp, (17, 17), 4)
+            frames.extend((sharp, blurred) if i % 2 else (blurred, sharp))
+        path = self.tmp / "blur.avi"
+        write_video(path, frames, "MJPG", fps=20)
+        selected = ingest.extract_keyframes(path, self.tmp / "images", 8, 80)
+        np.testing.assert_allclose([f.timestamp for f in selected], (np.arange(8)*2 + [1,0]*4)/20)
+        for frame in selected:
+            self.assertEqual(cv2.imread(str(self.tmp / "images" / frame.name)).shape, (60, 80, 3))
+
+        open_video = cv2.VideoCapture
+        for reported_count in (0, 120):
+            with self.subTest(reported_count=reported_count):
+                def missing_metadata(path):
+                    reader = Mock(wraps=open_video(path))
+                    reader.get.side_effect = {cv2.CAP_PROP_FRAME_COUNT: reported_count,
+                                              cv2.CAP_PROP_FPS: 0}.__getitem__
+                    return reader
+
+                with patch.object(cv2, "VideoCapture", side_effect=missing_metadata):
+                    selected = ingest.extract_keyframes(path, self.tmp / "recount", 8, 80)
+                np.testing.assert_allclose([f.timestamp for f in selected], (np.arange(8)*2 + [1,0]*4)/30)
+
+    def test_video_to_textured_room(self):
+        replica = sorted(REPLICA.glob("*.jpg"))[:24]
+        if len(replica) == 24:
+            def frames():
+                for path in replica:
+                    image = cv2.imread(str(path))
+                    yield cv2.resize(image, ingest._size(image.shape[1::-1], 640), interpolation=cv2.INTER_AREA)
+            fixture = "Replica room0"
+            images = frames()
+        else:
+            fixture = "synthetic room"
+            images = synthetic_room(24)
+        video, capture = self.tmp / "room.mp4", self.tmp / "capture"
+        frozen, room = self.tmp / "frozen", self.tmp / "room"
+        write_video(video, images, "mp4v")
+        summary = json.loads(self.cli("ingest-video", video, capture, "--max-frames", 20, "--max-edge",
+                                      640, "--matcher", "exhaustive"))
+        print(f"{fixture} ingest: {json.dumps(summary)}", flush=True)
+        self.assertEqual(summary["frames_extracted"], 20)
+        registered = summary["frames_registered"]
+        self.assertGreaterEqual(registered, 15)
+        self.assertEqual(summary["depth_frames"], registered)
+        self.assertGreater(summary["median_depth_coverage"], .10)
+        self.assertGreater(summary["sparse_dense_samples"], 0)
+        self.assertEqual(summary["scale_mode"], "room_height")
+        self.assertFalse((capture / "sfm").exists())
+        metadata = json.loads((capture / "transforms.json").read_text())
+        self.assertEqual(metadata["coordinate_convention"], "opencv")
+        self.assertEqual(metadata["depth_scale"], .001)
+        self.assertEqual(len(metadata["frames"]), registered)
+        coverage = []
+        for frame in metadata["frames"]:
+            shape = (frame["h"], frame["w"])
+            self.assertEqual(cv2.imread(str(capture / frame["file_path"])).shape[:2], shape)
+            depth = cv2.imread(str(capture / frame["depth_file_path"]), cv2.IMREAD_UNCHANGED)
+            self.assertEqual(depth.dtype, np.uint16)
+            self.assertEqual(depth.shape, shape)
+            self.assertGreater(np.count_nonzero(depth), 0)
+            self.assertTrue(((depth == 0) | ((depth >= 200) & (depth <= 12000))).all())
+            coverage.append(np.count_nonzero(depth) / depth.size)
+        self.assertAlmostEqual(float(np.median(coverage)), summary["median_depth_coverage"])
+        poses = np.array([frame["transform_matrix"] for frame in metadata["frames"]])
+        up = -poses[:, :3, 1].mean(axis=0)
+        np.testing.assert_allclose(up / np.linalg.norm(up), [0, 0, 1], atol=1e-6)
+        with PolycamSource(capture) as source:
+            self.assertEqual(len(source.registered_stamps()), registered)
+            self.assertTrue(source.observation(source.origin).depth_m.any())
+        start = perf_counter()
+        self.cli("freeze", capture, frozen, "--format", "auto", "--complete-holes", "--smooth", 2)
+        freeze_s = perf_counter() - start
+        with np.load(frozen / "mesh.npz") as mesh:
+            faces = len(mesh["faces"])
+            self.assertGreater(faces, 0)
+        start = perf_counter()
+        result = json.loads(self.cli("export-room", frozen, capture, room, "--format", "auto",
+                                     "--textured", "--texture-size", 512))
+        export_s = perf_counter() - start
+        glb = room / "generated" / result["glb"]
+        doc, binary = load_glb(glb)
+        primitive = doc["meshes"][0]["primitives"][0]
+        self.assertIn("TEXCOORD_0", primitive["attributes"])
+        material = doc["materials"][primitive["material"]]["pbrMetallicRoughness"]
+        texture = doc["textures"][material["baseColorTexture"]["index"]]
+        buffer = doc["bufferViews"][doc["images"][texture["source"]]["bufferView"]]
+        offset = buffer.get("byteOffset", 0)
+        encoded = binary[offset:offset + buffer["byteLength"]]
+        atlas = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(atlas.shape[:2], (512, 512))
+        self.assertTrue((room / "room.tscn").is_file())
+        print(f"{fixture} freeze_s={freeze_s:.6f} export_s={export_s:.6f} faces={faces} "
+              f"glb_bytes={glb.stat().st_size} atlas_bytes={len(encoded)}", flush=True)
+
+    def test_external_depth_photo_folder(self):
+        photos, depths, out = (self.tmp / name for name in ("photos", "depths", "out"))
+        photos.mkdir()
+        depths.mkdir()
+        for i, image in enumerate(synthetic_room(12)):
+            stem = f"phone-{i:03d}"
+            cv2.imwrite(str(photos / (stem + ".jpg")), image)
+            depth = np.full((96, 160), 1500 + i, np.uint16)
+            depth[:, :40] = 0
+            cv2.imwrite(str(depths / (stem + ".png")), depth)
+        start = perf_counter()
+        with patch.object(ingest, "_pair_depth", side_effect=AssertionError("unexpected stereo")), redirect_stdout(StringIO()) as output:
+            main(["ingest-video", str(photos), str(out), "--depth-dir", str(depths), "--scale-meters",
+                  "0.25", "--keep-sfm"])
+        summary = json.loads(output.getvalue())
+        print(f"external depth wall_s={perf_counter()-start:.6f} {json.dumps(summary)}", flush=True)
+        self.assertEqual(summary["scale_applied"], .25)
+        self.assertEqual(summary["scale_mode"], "explicit")
+        self.assertTrue((out / "sfm/database.db").is_file())
+        with PolycamSource(out) as source:
+            self.assertGreaterEqual(len(source.frames), 5)
+            for stamp, frame in source.frames.items():
+                expected = cv2.imread(str(depths / f"phone-{round(stamp*30):03d}.png"), cv2.IMREAD_UNCHANGED)
+                actual = cv2.imread(str(out / frame.depth), cv2.IMREAD_UNCHANGED)
+                np.testing.assert_array_equal(actual, cv2.resize(expected, frame.size, interpolation=cv2.INTER_NEAREST_EXACT))
+
+    def test_sparse_scale_and_fusion(self):
+        view = ingest.CameraView(None, (64, 48), np.eye(3), np.eye(4), np.arange(5))
+        view.pose[:3, 3] = [2, 3, 4]
+        pts = np.array([[0., i, 3.] for i in range(100)])
+        scaled, factor, mode = ingest.align_and_scale_poses([view], pts)
+        self.assertEqual(mode, "room_height")
+        self.assertAlmostEqual(np.ptp(np.percentile(scaled[:, 2], [2, 98])), 2.6)
+        self.assertAlmostEqual(np.linalg.norm(view.pose[:3, 3]), np.sqrt(29)*factor)
+        fused = ingest._fuse(np.float32([[0, 1, 1, 1], [2, 1.08, 2, 1.06], [0, 3, 0, 1.02]]))
+        np.testing.assert_allclose(fused, [2, 1.04, 0, 1.02])
+
+    def test_axial_depth_for_signed_and_vertical_baselines(self):
+        size = (256, 192)
+        k = np.array([[190., 0., 127.5], [0., 190., 95.5], [0., 0., 1.]])
+        target = ingest.CameraView(None, size, k, np.eye(4), np.arange(0))
+        image = np.random.default_rng(42).integers(0, 256, size[::-1], dtype=np.uint8)
+        for offset in ((.18, 0, .02), (-.18, 0, .02), (0, .18, .02), (0, -.18, .02)):
+            with self.subTest(offset=offset):
+                pose = np.eye(4)
+                pose[:3, :3] = cv2.Rodrigues(np.array([[.02], [.03], [0.]]))[0]
+                pose[:3, 3] = offset
+                other = ingest.CameraView(None, size, k, pose, np.arange(0))
+                transform = np.linalg.inv(pose)
+                plane = transform[:3, :3].copy()
+                plane[:, 2] += transform[:3, 3] / 2.6
+                homography = k @ plane @ np.linalg.inv(k)
+                pair = cv2.warpPerspective(image, homography, size)
+                depth = ingest._pair_depth(target, other, image, pair)
+                valid = depth[depth > 0]
+                self.assertGreater(len(valid), .15 * image.size)
+                self.assertLess(np.median(abs(valid - 2.6)), .05)
+        self.assertEqual(ingest._neighbors(0, [target, target], 2.6), [])
+
+    def test_external_depth_names_and_bit_depth(self):
+        # The first original stem exists but belongs to the second output frame.
+        views = [ingest.CameraView(ingest.Keyframe(f"frame_{i:04d}.jpg", stem, i, (2, 2)),
+                                   (2, 2), np.eye(3), np.eye(4), np.arange(0))
+                 for i, stem in enumerate(["frame_0001", "frame_0003"])]
+        for i in range(2):
+            cv2.imwrite(str(self.tmp / f"frame_{i:04d}.png"), np.full((2, 2), 1500+i, np.uint16))
+        maps = list(ingest._external_maps(self.tmp, views))
+        self.assertEqual([int(d[0, 0]) for d in maps], [1500, 1501])
+        cv2.imwrite(str(self.tmp / "frame_0000.png"), np.ones((2, 2), np.uint8))
+        with self.assertRaisesRegex(ValueError, "uint16"):
+            list(ingest._external_maps(self.tmp, views))
+
+    def test_insufficient_images(self):
+        photos = self.tmp / "photos"
+        photos.mkdir()
+        out = self.tmp / "capture"
+        with self.assertRaisesRegex(ValueError, "At least 5"):
+            ingest.ingest_video(photos, out)
+        self.assertFalse(out.exists())

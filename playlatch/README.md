@@ -101,6 +101,21 @@ python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "
 python -m playlatch freeze /path/to/transforms-capture "$work/transforms-frozen" --format auto
 ```
 
+## Phone video or photo folder input (`ingest-video`)
+
+Without a LiDAR sensor (for example, using a standard Samsung, Pixel or DSLR video or photo folder), convert an RGB video (`.mp4`/`.mov`/`.mkv`) or directory of photos into a calibrated `transforms.json` + 16-bit depth capture using OpenCV and CPU `pycolmap` (no `ffmpeg` or GPU required):
+
+```sh
+python -m playlatch ingest-video /path/to/room.mp4 "$work/capture" --max-frames 48 --room-height-m 2.6
+python -m playlatch freeze "$work/capture" "$work/frozen" --complete-holes --smooth 4
+python -m playlatch pick-room "$work/frozen" "$work/capture" "$work/selection.json"
+python -m playlatch export-room "$work/frozen" "$work/capture" "$work/room" \
+    --selection "$work/selection.json" --textured --texture-size 2048
+python -m playlatch open-room "$work/room"
+```
+
+`ingest-video` selects the sharpest frame per time bucket to drop motion blur, recovers distortion-free pinhole poses via `pycolmap`, levels camera-up to `+Z`, scales to `--room-height-m` (or an explicit `--scale-meters`), and computes left-right + multi-view consistency checked stereo depth PNGs (or accepts precomputed 16-bit millimetre maps via `--depth-dir`).
+
 ## Upgrade scanned parts to low-poly
 
 `upgrade-room` replaces rough selected `v1` scan parts with verified low-poly `v2` meshes, normalizes each upgraded part's pivot to its base center, and scores every candidate across calibrated multi-view RGB-D depth, silhouette IoU, free-space consistency, and `room_transfer` acceptance. Pass `--candidate PART=PATH.glb` (repeatable) to evaluate externally generated meshes (e.g., from Blender `bpy` scripts or 3D generators) through the same verifier.
@@ -167,6 +182,7 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
 | `adapters/tum_rgbd.py` | TUM directory and archive reader, timestamp registration, rectification and room commands |
 | `adapters/polycam.py` | Polycam Raw and Nerfstudio `transforms.json` reader, calibration and room commands |
+| `adapters/video_ingest.py` | Phone video / photo folder keyframe selection, CPU `pycolmap` SfM, and stereo depth ingestion |
 | `reference/` | Fit selections for captures 41069021 and 42445991 |
 | `../examples/arkit_room/` | Godot room templates used by the exporter |
 | `../examples/blender_addon/` | Single-file Blender 4.x / 5.3 companion add-on for editing and publishing rooms |

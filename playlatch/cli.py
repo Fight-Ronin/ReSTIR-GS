@@ -24,7 +24,18 @@ def smoke(args):
 
 
 def freeze(args):
-    args.adapter.freeze(args.raw_dir, args.frozen_dir, complete_holes=args.complete_holes, smooth_iters=args.smooth)
+    extra = dict(complete_planes=True) if args.complete_planes else {}
+    args.adapter.freeze(args.raw_dir, args.frozen_dir, complete_holes=args.complete_holes,
+                        smooth_iters=args.smooth, **extra)
+
+
+def ingest_video_cmd(args):
+    from playlatch.adapters.video_ingest import ingest_video
+
+    result = ingest_video(args.input_path, args.output_dir, max_frames=args.max_frames,
+                          max_edge=args.max_edge, matcher=args.matcher, scale_meters=args.scale_meters,
+                          room_height_m=args.room_height_m, depth_dir=args.depth_dir, keep_sfm=args.keep_sfm)
+    print(json.dumps(result, indent=2, allow_nan=False))
 
 
 def score(args):
@@ -35,6 +46,10 @@ def export_room(args):
     texture_options = {}
     if args.textured or args.texture_size != 2048:
         texture_options.update(textured=args.textured, texture_size=args.texture_size)
+    if args.exposure_align:
+        texture_options["exposure_align"] = True
+    if args.inpaint_unbaked:
+        texture_options["inpaint_unbaked"] = True
     result = args.adapter.export(args.frozen_dir, args.raw_dir, args.project_dir, repair=args.repair,
                                  selection=args.selection, overlay=args.overlay, **texture_options)
     print(json.dumps(result, indent=2))
@@ -152,10 +167,25 @@ def main(argv=None):
     baseline.add_argument("--godot", metavar="PATH", help="Override GODOT for the room package check")
     baseline.set_defaults(run=smoke)
 
+    ingest = commands.add_parser("ingest-video", help="Calibrate a phone video or photo folder into an RGB-D capture")
+    ingest.add_argument("input_path", type=Path)
+    ingest.add_argument("output_dir", type=Path)
+    ingest.add_argument("--max-frames", type=int, default=48)
+    ingest.add_argument("--max-edge", type=int, default=960, help="Maximum extracted image edge in pixels")
+    ingest.add_argument("--matcher", choices=("auto", "sequential", "exhaustive"), default="auto",
+                        help="Sequences of up to 30 frames always use exhaustive matching")
+    ingest.add_argument("--scale-meters", type=float, help="Metres per SfM unit, overriding the height estimate")
+    ingest.add_argument("--room-height-m", type=float, default=2.6, help="Estimated vertical scene span in metres")
+    ingest.add_argument("--depth-dir", type=Path, help="Aligned single-channel uint16 PNGs in millimetres")
+    ingest.add_argument("--keep-sfm", action="store_true", help="Retain the COLMAP database, models and images")
+    ingest.set_defaults(run=ingest_video_cmd)
+
     capture = commands.add_parser("freeze", help="Freeze a route and its predictions")
     capture.add_argument("raw_dir", type=Path)
     capture.add_argument("frozen_dir", type=Path)
     capture.add_argument("--complete-holes", action="store_true", help="Fill small gaps in the fused surface")
+    capture.add_argument("--complete-planes", action="store_true",
+                         help="Extend dominant planes across unobserved shadow voids (strictly preserving free space)")
     capture.add_argument("--smooth", type=int, default=0, metavar="INT", help="Taubin smoothing iterations (default 0)")
     capture.set_defaults(run=freeze)
 
@@ -182,6 +212,10 @@ def main(argv=None):
     room.add_argument("--repair", action="store_true", help="Include the selected planar patches")
     room.add_argument("--textured", action="store_true", help="Bake calibrated RGB views into an embedded texture")
     room.add_argument("--texture-size", type=int, default=2048, metavar="PIXELS", help="Square atlas size (default: 2048)")
+    room.add_argument("--exposure-align", action="store_true",
+                      help="Align per-view exposure gains and blend in linear light during texture baking")
+    room.add_argument("--inpaint-unbaked", action="store_true",
+                      help="Harmonically diffuse baked colors across unobserved texels inside valid UV charts")
     room.add_argument("--selection", type=Path, metavar="PATH", help="Use this selection file")
     room.add_argument("--overlay", type=Path, metavar="PATH",
                       help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
