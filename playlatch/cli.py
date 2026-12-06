@@ -407,6 +407,83 @@ def rebake_parts_cmd(args):
     return 0
 
 
+def audit_room_cmd(args):
+    from playlatch.frontends.room_audit import audit_room
+
+    stack, source = _open_capture_source(args.adapter, args.raw_dir)
+    with stack:
+        res = audit_room(
+            args.frozen_dir, source, output_dir=args.output_dir,
+            max_proposals=args.max_proposals, sample_views=args.sample_views,
+            capture_id=args.capture_id,
+        )
+    print(json.dumps(res.report, indent=2, allow_nan=False))
+    return 0
+
+
+def plan_room_cmd(args):
+    from playlatch.frontends.room_plan import plan_room
+
+    key = os.environ.get(args.api_key_env) if args.api_key_env else None
+    plan = plan_room(
+        args.audit_json,
+        planner=args.planner,
+        budget_cloud_calls=args.budget_cloud_calls,
+        overview_png=args.overview_png,
+        output_path=args.output_plan,
+        api_key=key,
+        vlm_model=args.vlm_model,
+        api_base=args.api_base,
+    )
+    print(json.dumps(plan, indent=2, allow_nan=False))
+    return 0
+
+
+def render_qa_cmd(args):
+    from playlatch.frontends.render_qa import render_qa
+
+    stack, source = _open_capture_source(args.adapter, args.raw_dir)
+    with stack:
+        res = render_qa(
+            args.v1_glb, args.v2_glb, source, args.output_png,
+            selection=args.selection, room_tscn=args.room_tscn,
+            max_views=args.max_views, part_names=args.parts,
+        )
+    print(json.dumps(res, indent=2, allow_nan=False))
+    return 0
+
+
+def build_room_cmd(args):
+    from playlatch.frontends.build_room import VIDEO_EXTS, build_room
+
+    if args.input_path.is_file() and args.input_path.suffix.lower() in VIDEO_EXTS:
+        adapter = get_adapter("polycam", args.input_path)
+    else:
+        adapter = get_adapter(args.format, args.input_path)
+    res = build_room(
+        args.input_path, args.output_dir,
+        adapter=adapter,
+        open_source_fn=_open_capture_source,
+        planner=args.planner,
+        budget_cloud_calls=args.budget_cloud_calls,
+        max_parts=args.max_parts,
+        cloud_provider=args.cloud_provider,
+        cloud_model=args.cloud_model,
+        target_polycount=args.target_polycount,
+        max_part_texture=args.max_part_texture,
+        match_scene_lighting=not args.no_match_scene_lighting,
+        uv_packer=args.uv_packer,
+        texture_size=args.texture_size,
+        seg_backend=args.seg_backend,
+        vlm_model=args.vlm_model,
+        vlm_api_base=args.vlm_api_base,
+        skip_assetize=args.skip_assetize,
+        level_from_depth=not args.no_level_from_depth,
+    )
+    print(json.dumps(res, indent=2, allow_nan=False))
+    return 0
+
+
 def check_room(args):
     from playlatch.checks.check_route_room import verify
 
@@ -616,7 +693,59 @@ def main(argv=None):
     rebake.add_argument("--no-inpaint", action="store_true", help="Disable harmonic inpainting of unobserved backfaces")
     rebake.set_defaults(run=rebake_parts_cmd)
 
-    for command in (capture, assess, picker, room, transfer, revise, upgrade, assetize, brief, auto_sel, rebake):
+    audit = commands.add_parser("audit-room", help="Discover 3D interior object proposals, defect metrics, and numbered overview")
+    audit.add_argument("frozen_dir", type=Path)
+    audit.add_argument("raw_dir", type=Path)
+    audit.add_argument("output_dir", type=Path)
+    audit.add_argument("--max-proposals", type=int, default=12)
+    audit.add_argument("--sample-views", type=int, default=16)
+    audit.add_argument("--capture-id")
+    audit.set_defaults(run=audit_room_cmd)
+
+    plan = commands.add_parser("plan-room", help="Rank audit-room proposals by worth and route into detailization tiers")
+    plan.add_argument("audit_json", type=Path)
+    plan.add_argument("output_plan", type=Path)
+    plan.add_argument("--planner", choices=("heuristic", "vlm"), default="heuristic")
+    plan.add_argument("--budget-cloud-calls", type=int, default=3)
+    plan.add_argument("--overview-png", type=Path)
+    plan.add_argument("--vlm-model", default="gpt-4o-mini")
+    plan.add_argument("--api-base", help="Optional OpenAI-compatible API base URL (or set OPENAI_BASE_URL)")
+    plan.add_argument("--api-key-env", help="Override environment variable holding the OpenAI API key")
+    plan.set_defaults(run=plan_room_cmd)
+
+    rqa = commands.add_parser("render-qa", help="Render pixel-aligned 3-column Real | v1 Scan | v2 Upgraded QA contact sheet")
+    rqa.add_argument("v1_glb", type=Path)
+    rqa.add_argument("v2_glb", type=Path)
+    rqa.add_argument("raw_dir", type=Path)
+    rqa.add_argument("output_png", type=Path)
+    rqa.add_argument("--selection", type=Path)
+    rqa.add_argument("--room-tscn", type=Path)
+    rqa.add_argument("--max-views", type=int, default=3)
+    rqa.add_argument("--parts", nargs="+", metavar="NAME")
+    rqa.set_defaults(run=render_qa_cmd)
+
+    build = commands.add_parser("build-room", help="One-command resumable capture/video -> editable upgraded Godot room")
+    build.add_argument("input_path", type=Path, help="Raw RGB-D capture directory or handheld video (.mov/.mp4)")
+    build.add_argument("output_dir", type=Path)
+    build.add_argument("--planner", choices=("heuristic", "vlm"), default="heuristic")
+    build.add_argument("--budget-cloud-calls", type=int, default=3)
+    build.add_argument("--max-parts", type=int, default=3)
+    build.add_argument("--cloud-provider", choices=("fal", "tripo", "meshy"))
+    build.add_argument("--cloud-model", metavar="MODEL")
+    build.add_argument("--target-polycount", type=int, default=6000)
+    build.add_argument("--max-part-texture", type=int, default=1024)
+    build.add_argument("--no-match-scene-lighting", action="store_true")
+    build.add_argument("--uv-packer", choices=("auto", "ortho", "xatlas"), default="xatlas")
+    build.add_argument("--texture-size", type=int, default=2048)
+    build.add_argument("--seg-backend", choices=("auto", "sam2", "depth_region"), default="auto")
+    build.add_argument("--vlm-model", default="gpt-4o-mini")
+    build.add_argument("--vlm-api-base", help="Optional OpenAI-compatible API base URL")
+    build.add_argument("--skip-assetize", action="store_true")
+    build.add_argument("--no-level-from-depth", action="store_true")
+    build.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto")
+    build.set_defaults(run=build_room_cmd)
+
+    for command in (capture, assess, picker, room, transfer, revise, upgrade, assetize, brief, auto_sel, rebake, audit, rqa):
         command.add_argument("--format", choices=("auto", "arkit", "tum", "polycam"), default="auto",
                              help="Raw capture format (default: detect from input)")
 
@@ -638,7 +767,7 @@ def main(argv=None):
             rebake.error("--max-views must be at least 1")
     if args.command == "freeze" and args.smooth < 0:
         capture.error("--smooth must be nonnegative")
-    if hasattr(args, "format"):
+    if hasattr(args, "format") and hasattr(args, "raw_dir"):
         try:
             args.adapter = get_adapter(args.format, args.raw_dir)
         except ValueError as exc:
