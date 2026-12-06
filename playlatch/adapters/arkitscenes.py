@@ -246,7 +246,7 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
 
 
 def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048,
-           exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
+           pbr_maps=False, exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output)]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -256,6 +256,8 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
         command.extend(["--overlay", str(overlay)])
     if textured:
         command.append("--textured")
+    if pbr_maps:
+        command.append("--pbr-maps")
     if textured or texture_size != 2048:
         command.extend(["--texture-size", str(texture_size)])
     if exposure_align:
@@ -272,7 +274,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
         result = room_export.export(
             mesh, route, ARKitScenesSource(raw), marks, output, template=TEMPLATE, repair=repair,
             overlay=overlay, room_prefix=ROOM_PREFIX, command=command, seed_material=_seed_material,
-            textured=textured, texture_size=texture_size,
+            textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
             exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked, uv_packer=uv_packer,
             room_label=ROOM_LABEL, view_aliases={"tabletop_view": "DiningTabletop"},
         )

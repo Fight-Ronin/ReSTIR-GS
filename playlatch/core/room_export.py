@@ -47,6 +47,8 @@ def number(value):
 
 def normalize_part(mark):
     name = mark["name"]
+    if mark.setdefault("physics_mode", "static") not in ("static", "dynamic"):
+        raise ValueError(f"{name}: physics_mode must be 'static' or 'dynamic'")
     if not number(mark.get("fit_stamp")):
         raise ValueError(f"{name}: expected a numeric fit_stamp")
     mark["outline"] = polygon(mark.get("outline"))
@@ -266,6 +268,7 @@ class MeshPart:
     colors: np.ndarray
     editable_material: bool = False
     visual_only: bool = False
+    physics_mode: str = "static"
 
 
 def split_parts(mesh, source: CaptureSource, allowed, marks):
@@ -273,9 +276,9 @@ def split_parts(mesh, source: CaptureSource, allowed, marks):
     views = {}
     parts = []
 
-    def subset(name, mask, editable=False):
+    def subset(name, mask, editable=False, physics_mode="static"):
         return MeshPart(name, mesh["vertices"], mesh["faces"][mask], mesh["normals"][mask],
-                        mesh["colors"][mask], editable_material=editable)
+                        mesh["colors"][mask], editable_material=editable, physics_mode=physics_mode)
 
     for mark in marks:
         name = mark["name"]
@@ -284,7 +287,7 @@ def split_parts(mesh, source: CaptureSource, allowed, marks):
         selected = remaining & selected_faces(mesh, fit, mark)
         if not selected.any():
             raise ValueError(f"{name}: no unassigned faces in the fit selection")
-        parts.append(subset(name, selected, mark["editable_material"]))
+        parts.append(subset(name, selected, mark["editable_material"], mark.get("physics_mode", "static")))
         remaining[selected] = False
         views[name] = camera_frame(mark["fit_stamp"], *fit[:2], source.capture_to_gltf)
     return [subset("RoomShell", remaining), *parts], views
@@ -334,7 +337,9 @@ def smooth_corner_normals(vertices, faces, face_normals, *, crease_deg=50.0):
     return np.divide(summed, length, out=np.repeat(unit, 3, axis=0), where=length > 1e-15).reshape(-1, 3, 3)
 
 
-def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None):
+def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None, orm_rgb=None, normal_rgb=None):
+    if atlas_rgb is None and (orm_rgb is not None or normal_rgb is not None):
+        raise ValueError("PBR surface maps require atlas_rgb")
     doc = dict(asset={"version": "2.0", "generator": "PlayLatch"}, scene=0, scenes=[dict(nodes=[0])],
                nodes=[dict(name="RoomGeometry", children=[], extras={})], meshes=[], buffers=[{}], bufferViews=[], accessors=[],
                materials=[dict(name="Captured finish", doubleSided=True,
@@ -346,16 +351,35 @@ def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None
     if atlas_rgb is not None:
         if uv_per_part is None or len(uv_per_part) != len(parts):
             raise ValueError("Expected corner UVs for each textured part")
-        png = BytesIO()
-        Image.fromarray(atlas_rgb).save(png, format="PNG")
-        doc["images"] = [dict(bufferView=append_bytes(doc, binary, png.getvalue()), mimeType="image/png")]
+        doc["images"] = []
         doc["samplers"] = [dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)]
-        doc["textures"] = [dict(source=0, sampler=0)]
-        doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = dict(index=0)
+        doc["textures"] = []
+
+        def embed(rgb):
+            png = BytesIO()
+            Image.fromarray(rgb).save(png, format="PNG")
+            index = len(doc["images"])
+            doc["images"].append(dict(bufferView=append_bytes(doc, binary, png.getvalue()), mimeType="image/png"))
+            doc["textures"].append(dict(source=index, sampler=0))
+            return index
+
+        material = doc["materials"][0]
+        pbr = material["pbrMetallicRoughness"]
+        pbr["baseColorTexture"] = dict(index=embed(atlas_rgb))
+        if orm_rgb is not None:
+            orm = embed(orm_rgb)
+            material["occlusionTexture"] = dict(index=orm, strength=0.85)
+            pbr["metallicRoughnessTexture"] = dict(index=orm)
+        if normal_rgb is not None:
+            from .texture_bake import compute_corner_tangents
+
+            material["normalTexture"] = dict(index=embed(normal_rgb), scale=0.65)
     for i, part in enumerate(parts):
         extras = {"part_id": part.name}
         if part.visual_only:
             extras["visual_only"] = True
+        if part.physics_mode != "static":
+            extras["physics_mode"] = part.physics_mode
         node = dict(name=part.name, extras=extras)
         doc["nodes"][0]["children"].append(len(doc["nodes"]))
         doc["nodes"].append(node)
@@ -383,6 +407,9 @@ def write_mesh(path, parts, capture_to_gltf, *, atlas_rgb=None, uv_per_part=None
             if reverse_winding:
                 uv = uv[:, ::-1]
             attrs["TEXCOORD_0"] = append_array(doc, binary, uv.reshape(-1, 2), "VEC2", 5126, 34962)
+            if normal_rgb is not None:
+                tangent = compute_corner_tangents(tri, normal, uv.reshape(-1, 2))
+                attrs["TANGENT"] = append_array(doc, binary, tangent, "VEC4", 5126, 34962)
         doc["accessors"][attrs["POSITION"]].update(min=tri.min(axis=0).tolist(), max=tri.max(axis=0).tolist())
         node["mesh"] = len(doc["meshes"])
         doc["meshes"].append(dict(name=part.name, primitives=[dict(attributes=attrs, material=0)]))
@@ -461,14 +488,16 @@ def room_readme(marks, repair, material_note, parts, command=(), room_label="Pla
 
 def export(mesh, route, source: CaptureSource, selection, output, *, template, repair=False,
            overlay=None, room_prefix=None, command=(), seed_material=None, view_aliases=None,
-           room_label="PlayLatch room", textured=False, texture_size=2048,
+           room_label="PlayLatch room", textured=False, texture_size=2048, pbr_maps=False,
            exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
     """Publish an in-memory mesh and calibrated route using caller-supplied Godot templates.
 
     route contains time, world_to_cam, k, size and fit_stamps. Only fit_stamps
     may supply selection evidence. selection is the declarative JSON mapping.
+    Baking PBR maps also enables textured export.
     """
     started = perf_counter()
+    textured = textured or pbr_maps
     output, template = Path(output), Path(template)
     marks = normalize_selection(selection)
     transform = source.capture_to_gltf
@@ -517,18 +546,23 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
         readme = staged / "README.md"
         readme.write_text(room_readme(marks, repair, material_note, parts, command, room_label))
         bake_stats = None
-        atlas = uvs = None
+        atlas = uvs = orm = normal_map = None
         if textured:
-            from .texture_bake import bake_atlas, pack_uv_atlas
+            from .texture_bake import _rasterize, bake_atlas, bake_pbr_maps, pack_uv_atlas
 
             uvs, packing = pack_uv_atlas(parts, texture_size=texture_size, method=uv_packer)
+            raster = _rasterize(parts, uvs, texture_size) if pbr_maps else None
             atlas, bake_stats = bake_atlas(
                 parts, uvs, source, route["fit_stamps"],
                 texture_size=texture_size, packing=packing,
                 linear_blend=exposure_align, exposure_compensation=exposure_align,
-                inpaint_unbaked=inpaint_unbaked,
+                inpaint_unbaked=inpaint_unbaked, raster=raster,
             )
-        write_mesh(gen / "room.glb", parts, transform, atlas_rgb=atlas, uv_per_part=uvs)
+            if pbr_maps:
+                orm, normal_map, bake_stats["pbr_maps"] = bake_pbr_maps(
+                    parts, uvs, atlas, texture_size=texture_size, raster=raster)
+        write_mesh(gen / "room.glb", parts, transform, atlas_rgb=atlas, uv_per_part=uvs,
+                   orm_rgb=orm, normal_rgb=normal_map)
         model = versioned(gen / "room.glb")
         shutil.copyfile(template / "room_collision.gd", gen / "collision.gd")
         collision = versioned(gen / "collision.gd")

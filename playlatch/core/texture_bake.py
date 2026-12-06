@@ -4,9 +4,10 @@ from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 
+import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import distance_transform_edt, label as cc_label
+from scipy.ndimage import distance_transform_edt, gaussian_filter, label as cc_label
 
 from .glb import append_array, append_bytes, load_glb, save_glb, srgb_to_linear
 from .visibility import depth_buffer
@@ -180,6 +181,7 @@ def _pack_uv_xatlas(parts, *, texture_size=2048, gutter_px=4):
     pack_opts = xatlas.PackOptions()
     pack_opts.padding = int(gutter_px)
     pack_opts.resolution = int(texture_size)
+    pack_opts.max_chart_size = int(texture_size)
     pack_opts.bilinear = True
     pack_opts.blockAlign = True
     atlas.generate(pack_options=pack_opts)
@@ -196,6 +198,7 @@ def _pack_uv_xatlas(parts, *, texture_size=2048, gutter_px=4):
         verts_uv = np.asarray(verts_uv, dtype=np.float64)
         if len(verts_uv) and verts_uv.max() > 1.01:
             verts_uv = np.column_stack((verts_uv[:, 0] / scale_x, verts_uv[:, 1] / scale_y))
+        verts_uv = np.clip(verts_uv, 0.0, 1.0)
         corners = verts_uv[np.asarray(indices, dtype=np.int64).ravel()].reshape(-1, 3, 2)
         if len(corners) != len(part.faces):
             raise RuntimeError(f"xatlas returned {len(corners)} faces for {len(part.faces)} input faces")
@@ -287,6 +290,139 @@ def _rasterize(parts, uv_per_part, size):
             face_id[pixels] = f
             part_id[pixels] = i
     return pos, normal, face_id, part_id
+
+
+def compute_corner_tangents(positions, normals, uvs):
+    """Compute orthonormal glTF tangent frames in the supplied triangle corner order."""
+    p = np.asarray(positions, dtype=float).reshape(-1, 3, 3)
+    uv = np.asarray(uvs, dtype=float).reshape(-1, 3, 2)
+    n = np.asarray(normals, dtype=float).reshape(p.shape)
+    n = n / np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-30)
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    uv1, uv2 = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]
+    det = _cross(uv1, uv2)
+    inv = np.divide(1., det, out=np.zeros_like(det), where=abs(det) > 1e-12)[:, None]
+    t = ((e1 * uv2[:, 1:2] - e2 * uv1[:, 1:2]) * inv)[:, None, :]
+    b = ((e2 * uv1[:, 0:1] - e1 * uv2[:, 0:1]) * inv)[:, None, :]
+    t = t - n * np.sum(n * t, axis=2, keepdims=True)
+    length = np.linalg.norm(t, axis=2)
+    usable = length > 1e-8
+    t[usable] /= length[usable, None]
+    # Project the least-aligned coordinate axis onto the tangent plane.
+    fallback_n = n[~usable]
+    axis = np.eye(3)[np.argmin(abs(fallback_n), axis=1)]
+    fallback = axis - fallback_n * np.sum(axis * fallback_n, axis=1, keepdims=True)
+    t[~usable] = fallback / np.linalg.norm(fallback, axis=1, keepdims=True)
+    result = np.empty((*p.shape[:2], 4), dtype="<f4")
+    result[..., :3] = t
+    result[..., 3] = np.where(usable & (np.sum(np.cross(n, t) * b, axis=2) < 0), -1, 1)
+    return result.reshape(-1, 4)
+
+
+def _surface_density(parts, voxel_m):
+    triangles = np.concatenate([p.vertices[p.faces] for p in parts if len(p.faces)])
+    origin = triangles.min(axis=(0, 1)) - 0.55
+    span = triangles.max(axis=(0, 1)) + 0.55 - origin
+    vox = max(float(voxel_m), float(span.max()) / 192)
+    occ = np.zeros(np.ceil(span / vox).astype(int) + 1, dtype=bool)
+    tri = (triangles - origin) / vox
+
+    def occupy(points):
+        occ[tuple(np.rint(points.reshape(-1, 3)).astype(np.intp).T)] = True
+
+    occupy(tri)
+    occupy(tri.mean(axis=1))
+    # Half-voxel spacing covers the interiors of long triangles as well as their edges.
+    edges = tri - np.roll(tri, 1, axis=1)
+    steps = np.maximum(1, np.ceil(2 * np.linalg.norm(edges, axis=2).max(axis=1)).astype(int))
+    for count in np.unique(steps):
+        i, j = np.tril_indices(count + 1)
+        u, v = (i - j)[:, None] / count, j[:, None] / count
+        ids = np.flatnonzero(steps == count)
+        batch = max(1, 65536 // len(u))
+        for start in range(0, len(ids), batch):
+            a, b, c = tri[ids[start:start + batch]].transpose(1, 0, 2)[:, :, None, :]
+            occupy(a + u * (b - a) + v * (c - a))
+    density = gaussian_filter(occ.astype(np.float32), sigma=0.65, mode="constant")
+    return density.clip(0, 1), origin, vox
+
+
+def _ambient_occlusion(pos, normals, density, origin, vox):
+    # Uniform azimuth within each ring, weighted by the incident cosine.
+    rays = [(0., 0., 1.)]
+    for count, elevation, phase in ((5, 35, 0.), (6, 60, np.pi / 6)):
+        angle = np.arange(count) * (2 * np.pi / count) + phase
+        el = np.deg2rad(elevation)
+        rays.extend(zip(np.cos(angle) * np.cos(el), np.sin(angle) * np.cos(el), np.full(count, np.sin(el))))
+    total_weight = sum(z for _, _, z in rays)
+    ao = np.empty(len(pos), dtype=np.float32)
+    # A zero border makes clipped lookups outside the volume return empty space.
+    field = np.pad(density, 1)
+    limits = np.array(field.shape) - 1
+    for start in range(0, len(pos), 65536):
+        chunk = slice(start, start + 65536)
+        n = normals[chunk] / np.maximum(np.linalg.norm(normals[chunk], axis=1, keepdims=True), 1e-20)
+        axis = np.zeros_like(n)
+        axis[np.arange(len(n)), np.argmin(abs(n), axis=1)] = 1
+        u = np.cross(axis, n)
+        u /= np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-20)
+        v = np.cross(n, u)
+        base = ((pos[chunk] - origin) / vox + 1).astype(np.float32) + 1.4 * n
+        base, u, v, n = (np.ascontiguousarray(a.T) for a in (base, u, v, n))
+        occlusion = np.zeros(base.shape[1], np.float32)
+        for x, y, z in rays:
+            ray = np.float32(x) * u + np.float32(y) * v + np.float32(z) * n
+            depth = np.zeros_like(occlusion)
+            # Integrate the smoothed surface density over the radial intervals,
+            # with distance falloff. Saturate each ray at one opaque surface.
+            for radius, weight in ((2.2, 2.2), (4., 2.0), (7., 1.8), (11.5, 1.6)):
+                ix, iy, iz = np.rint(base + radius * ray).astype(np.int32)
+                depth += weight * field[ix.clip(0, limits[0]), iy.clip(0, limits[1]), iz.clip(0, limits[2])]
+            occlusion += np.float32(z) * np.minimum(depth, 1.)
+        ao[chunk] = np.clip(1. - (0.65 / total_weight) * occlusion, 0.35, 1.)
+    return ao
+
+
+def bake_pbr_maps(parts, uv_per_part, atlas_rgb, *, texture_size=2048, voxel_m=0.04,
+                  normal_strength=1.0, raster=None):
+    """Bake geometric AO, dielectric roughness and chart-masked tangent-space detail."""
+    start = perf_counter()
+    pos, normals, face, part_id = _rasterize(parts, uv_per_part, texture_size) if raster is None else raster
+    valid = face >= 0
+    if not valid.any():
+        raise ValueError("Atlas contains no covered texel centers")
+    if atlas_rgb.shape != (*valid.shape, 3):
+        raise ValueError("Expected an RGB atlas matching the raster dimensions")
+    density, origin, vox = _surface_density(parts, voxel_m)
+    ao = _ambient_occlusion(pos[valid], normals[valid], density, origin, vox)
+
+    lum = atlas_rgb @ (np.array([0.2126, 0.7152, 0.0722], np.float32) / 255)
+    mean = cv2.GaussianBlur(lum, (0, 0), 2.)
+    detail = cv2.GaussianBlur(abs(lum - mean), (0, 0), 3.5)
+    contrast = np.sqrt(np.maximum(cv2.GaussianBlur(lum * lum, (0, 0), 2.) - mean * mean, 0.))
+    roughness = 0.56 + 0.39 * (1. - np.exp(-10. * detail - 3. * contrast))
+    orm = np.zeros(atlas_rgb.shape, np.uint8)
+    orm[valid, 0] = np.rint(255 * ao).astype(np.uint8)
+    orm[..., 1] = np.rint(255 * roughness).astype(np.uint8)
+
+    # Invalid neighbors (including the image exterior) and adjacent parts flatten relief.
+    ids = np.where(valid, part_id, -1).astype(np.float32)
+    kernel = np.ones((3, 3), np.uint8)
+    interior = valid & (cv2.erode(ids, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=-1)
+                        == cv2.dilate(ids, kernel))
+    normal = np.ones((*lum.shape, 3), np.float32)
+    for channel, (dx, dy) in enumerate(((1, 0), (0, 1))):
+        grad = cv2.Scharr(lum, cv2.CV_32F, dx, dy) / 32.
+        normal[..., channel] = np.where(interior, -2.5 * normal_strength * grad, 0.)
+    normal /= np.linalg.norm(normal, axis=2, keepdims=True)
+    normal_rgb = np.rint((normal * 0.5 + 0.5) * 255).clip(0, 255).astype(np.uint8)
+
+    nearest = tuple(distance_transform_edt(~valid, return_distances=False, return_indices=True))
+    orm, normal_rgb = orm[nearest], normal_rgb[nearest]
+    rough = roughness[valid]
+    return orm, normal_rgb, dict(ao_range=[float(ao.min()), float(ao.max())],
+                                 roughness_range=[float(rough.min()), float(rough.max())],
+                                 voxel_m=vox, pbr_bake_s=perf_counter() - start)
 
 
 def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, *, relaxed,
@@ -442,7 +578,7 @@ def _uv_stats(parts, uv_per_part, size):
 
 def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max_views=96, gutter_px=4,
                packing=None, linear_blend=False, exposure_compensation=False, depth_edge_guard=True,
-               inpaint_unbaked=False, occluders=()):
+               inpaint_unbaked=False, occluders=(), raster=None):
     """Bake fit observations at texel centers.
 
     The UVs already include the packing gutter. Dilation fills all unoccupied pixels
@@ -452,7 +588,7 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     """
     start = perf_counter()
     stats = dict(packing) if packing is not None else _uv_stats(parts, uv_per_part, texture_size)
-    pos, normal, face, part_id = _rasterize(parts, uv_per_part, texture_size)
+    pos, normal, face, part_id = _rasterize(parts, uv_per_part, texture_size) if raster is None else raster
     valid = face >= 0
     if not valid.any():
         raise ValueError("Atlas contains no covered texel centers")

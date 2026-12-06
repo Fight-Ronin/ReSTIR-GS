@@ -310,7 +310,7 @@ def _room_inputs(frozen):
 
 
 def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *, textured=False, texture_size=2048,
-                    exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
+                    pbr_maps=False, exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
     command = ["python", "-m", "playlatch", "export-room", str(frozen), str(raw_dir), str(output), "--format", ROOM_PREFIX]
     if selection is not None:
         command.extend(["--selection", str(selection)])
@@ -320,6 +320,8 @@ def _export_command(frozen, raw_dir, output, selection, repair, overlay=None, *,
         command.extend(["--overlay", str(overlay)])
     if textured:
         command.append("--textured")
+    if pbr_maps:
+        command.append("--pbr-maps")
     if textured or texture_size != 2048:
         command.extend(["--texture-size", str(texture_size)])
     if exposure_align:
@@ -363,18 +365,18 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
 
 
 def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=None, textured=False, texture_size=2048,
-           exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
+           pbr_maps=False, exposure_align=False, inpaint_unbaked=False, uv_packer="ortho"):
     frozen = Path(frozen)
     with PolycamSource(raw_dir) as source:
         lock = _verify_lock(frozen, source)
         mesh, route = _room_inputs(frozen)
         marks = json.loads(Path(selection).read_text()) if selection else dict(capture=source.capture_id)
         command = _export_command(frozen, raw_dir, output, selection, repair, overlay,
-                                  textured=textured, texture_size=texture_size,
+                                  textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
                                   exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
                                   uv_packer=uv_packer)
         result = room_export.export(mesh, route, source, marks, output, template=TEMPLATE, room_prefix=ROOM_PREFIX,
-                                    textured=textured, texture_size=texture_size,
+                                    textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
                                     exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
                                     uv_packer=uv_packer,
                                     room_label="Polycam RGB-D room", repair=repair, overlay=overlay, command=command)

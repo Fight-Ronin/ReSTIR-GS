@@ -50,6 +50,8 @@ def export_room(args):
     texture_options = {}
     if args.textured or args.texture_size != 2048:
         texture_options.update(textured=args.textured, texture_size=args.texture_size)
+    if args.pbr_maps:
+        texture_options.update(pbr_maps=True, textured=True)
     if args.exposure_align:
         texture_options["exposure_align"] = True
     if args.inpaint_unbaked:
@@ -440,6 +442,8 @@ def main(argv=None):
     room.add_argument("project_dir", type=Path)
     room.add_argument("--repair", action="store_true", help="Include the selected planar patches")
     room.add_argument("--textured", action="store_true", help="Bake calibrated RGB views into an embedded texture")
+    room.add_argument("--pbr-maps", action="store_true",
+                      help="Bake geometric AO, micro-detail roughness, and tangent-space normal maps (enables --textured)")
     room.add_argument("--texture-size", type=int, default=2048, metavar="PIXELS", help="Square atlas size (default: 2048)")
     room.add_argument("--exposure-align", action="store_true",
                       help="Align per-view exposure gains and blend in linear light during texture baking")

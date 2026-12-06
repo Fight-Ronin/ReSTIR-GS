@@ -17,6 +17,12 @@ var edit_pending := false
 var moved_part: MeshInstance3D
 var saved_transform: Transform3D
 var visual_faces := {}
+var held_part: MeshInstance3D
+var held_body: RigidBody3D
+var held_distance := 1.35
+var grab_pending := false
+var toss_pending := false
+var promoted_parts := {}
 
 
 func _ready() -> void:
@@ -44,7 +50,7 @@ func seek(i: int) -> void:
 
 func update_status() -> void:
     if walking:
-        $HUD/Status.text = "Walk   ·   WASD move   ·   RMB look   ·   P return"
+        $HUD/Status.text = "Walk   ·   WASD move   ·   RMB look   ·   E move   ·   G grab   ·   T toss   ·   P return"
     elif free:
         $HUD/Status.text = "Free camera   ·   WASD move   ·   Q/E down/up   ·   RMB look   ·   F return   ·   P walk"
     else:
@@ -83,34 +89,154 @@ func start_walk() -> void:
 func restore_part() -> void:
     if moved_part:
         moved_part.transform = saved_transform
+        if moved_part.has_meta("playlatch_dynamic_body"):
+            var body: RigidBody3D = moved_part.get_meta("playlatch_dynamic_body")
+            body.transform = saved_transform
+            body.freeze = false
         moved_part = null
 
 
 func stop_walk() -> void:
     restore_part()
+    restore_dynamic_parts()
     walking = false
     edit_pending = false
+    grab_pending = false
+    toss_pending = false
     $HUD/Crosshair.hide()
     $HUD/Target.hide()
     Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
     seek(index)
 
 
-func ray_hit(start: Vector3, end: Vector3) -> Dictionary:
+func _collision_controller(part: MeshInstance3D) -> Node:
+    var node := part.get_parent()
+    while node:
+        if node.has_method("make_dynamic"):
+            return node
+        if node == $Room:
+            break
+        node = node.get_parent()
+    return null
+
+
+func _is_editable_part(part: MeshInstance3D) -> bool:
+    return (is_instance_valid(part) and not part.get_meta("playlatch_visual_only", false)
+        and not part.get_meta("playlatch_pending", false) and not part.get_meta("playlatch_blocked", false)
+        and str(part.get_meta("part_id", part.name)) != "RoomShell")
+
+
+func _ensure_dynamic(part: MeshInstance3D) -> RigidBody3D:
+    var ctrl := _collision_controller(part)
+    if not ctrl:
+        return null
+    var original := saved_transform if part == moved_part else part.transform
+    var already_dynamic := (part.has_meta("playlatch_dynamic_body")
+        and is_instance_valid(part.get_meta("playlatch_dynamic_body")))
+    var body: RigidBody3D = ctrl.make_dynamic(part)
+    if body:
+        if not promoted_parts.has(part):
+            promoted_parts[part] = {"transform": original, "was_static": not already_dynamic}
+        if part == moved_part:
+            moved_part = null
+    return body
+
+
+func grab_or_drop_aimed() -> bool:
+    if held_part and is_instance_valid(held_body):
+        held_body.freeze = false
+        held_body.sleeping = false
+        held_part = null
+        held_body = null
+        return true
+    var part := aimed_part()
+    if not _is_editable_part(part):
+        return false
+    var body := _ensure_dynamic(part)
+    if not body:
+        return false
+    held_part = part
+    held_body = body
+    var radius: float = part.get_meta("playlatch_radius", 0.3)
+    held_distance = clampf(radius + 0.75, 1.1, 2.4)
+    body.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+    body.freeze = true
+    body.linear_velocity = Vector3.ZERO
+    body.angular_velocity = Vector3.ZERO
+    _update_held_body()
+    return true
+
+
+func toss_aimed() -> bool:
+    var forward := -camera.global_basis.z.normalized()
+    var body := held_body
+    var lift := 0.2
+    if held_part and is_instance_valid(body):
+        held_part = null
+        held_body = null
+    else:
+        var part := aimed_part()
+        if not _is_editable_part(part):
+            return false
+        body = _ensure_dynamic(part)
+        if not body:
+            return false
+        lift = 0.25
+    body.freeze = false
+    body.sleeping = false
+    body.apply_central_impulse((forward + Vector3.UP * lift).normalized() * 5.0 * body.mass)
+    return true
+
+
+func restore_dynamic_parts() -> void:
+    held_part = null
+    held_body = null
+    for part in promoted_parts:
+        if not is_instance_valid(part):
+            continue
+        var entry: Dictionary = promoted_parts[part]
+        if entry.was_static:
+            _collision_controller(part).restore_static(part, entry.transform)
+        else:
+            var body: RigidBody3D = part.get_meta("playlatch_dynamic_body")
+            body.transform = entry.transform
+            body.linear_velocity = Vector3.ZERO
+            body.angular_velocity = Vector3.ZERO
+            body.freeze = false
+    promoted_parts.clear()
+
+
+func _update_held_body() -> void:
+    var local_center: Vector3 = held_part.get_meta("playlatch_local_center", Vector3.ZERO)
+    var target_center := camera.global_position - camera.global_basis.z.normalized() * held_distance
+    held_body.global_position = target_center - held_body.global_basis * local_center
+
+
+func _held_exclude() -> Array[RID]:
+    var exclude: Array[RID] = []
+    if is_instance_valid(held_body):
+        exclude.append(held_body.get_rid())
+    return exclude
+
+
+func ray_hit(start: Vector3, end: Vector3, exclude: Array[RID] = []) -> Dictionary:
     var query := PhysicsRayQueryParameters3D.create(start, end)
+    query.exclude = exclude
     return get_world_3d().direct_space_state.intersect_ray(query)
 
 
 func aimed_part() -> MeshInstance3D:
     var start := camera.global_position
     var end := start - camera.global_basis.z * PICK_RANGE
-    var hit := ray_hit(start, end)
+    var hit := ray_hit(start, end, _held_exclude())
     var target: MeshInstance3D
     var nearest := start.distance_squared_to(end)
     if not hit.is_empty():
         nearest = start.distance_squared_to(hit.position)
         if hit.collider.is_in_group("playlatch_collider"):
             target = hit.collider.get_parent()
+        elif hit.collider.is_in_group("playlatch_dynamic_body"):
+            target = hit.collider.get_meta("playlatch_mesh", null)
     # Visual patches have no physics shape. Test their rendered triangles only
     # in mesh coordinates and keep hits in front of the nearest solid.
     for part: MeshInstance3D in visual_faces:
@@ -130,9 +256,13 @@ func aimed_part() -> MeshInstance3D:
 
 
 func inspect_target(forward: Vector3) -> void:
+    if held_part:
+        $HUD/Target.text = str(held_part.get_meta("part_id", held_part.name)) + "  [held]   ·   G drop   ·   T toss"
+        edit_pending = false
+        return
     var part := aimed_part()
     var caption := "—"
-    var editable := false
+    var editable := _is_editable_part(part)
     if part:
         caption = str(part.get_meta("part_id"))
         if part.get_meta("playlatch_visual_only", false):
@@ -141,8 +271,6 @@ func inspect_target(forward: Vector3) -> void:
             caption += "  [awaiting confirmation]"
         elif part.get_meta("playlatch_blocked", false):
             caption += "  [blocked]"
-        else:
-            editable = caption != "RoomShell"
     if edit_pending:
         edit_pending = false
         if moved_part:
@@ -150,11 +278,16 @@ func inspect_target(forward: Vector3) -> void:
         elif editable:
             moved_part = part
             saved_transform = part.transform
-            part.global_position += forward * 1.5
+            if part.has_meta("playlatch_dynamic_body"):
+                var body: RigidBody3D = part.get_meta("playlatch_dynamic_body")
+                body.freeze = true
+                body.global_position += forward * 1.5
+            else:
+                part.global_position += forward * 1.5
     if moved_part:
         caption += "   ·   E restore " + str(moved_part.name)
     elif editable:
-        caption += "   ·   E move aside"
+        caption += "   ·   E move aside   ·   G grab   ·   T toss"
     $HUD/Target.text = caption
 
 
@@ -163,7 +296,7 @@ func _physics_process(delta: float) -> void:
         return
     if landing_pending:
         landing_pending = false
-        var floor_hit := ray_hit(camera.global_position, camera.global_position + Vector3.DOWN * 1.8)
+        var floor_hit := ray_hit(camera.global_position, camera.global_position + Vector3.DOWN * 1.8, _held_exclude())
         if not floor_hit.is_empty() and floor_hit.normal.y > 0.7:
             walker.global_position = floor_hit.position + Vector3.UP * walker.safe_margin
     var forward := Vector3.FORWARD.rotated(Vector3.UP, camera.global_rotation.y)
@@ -176,6 +309,14 @@ func _physics_process(delta: float) -> void:
     walker.velocity.y -= 9.8 * delta
     walker.move_and_slide()
     camera.global_position = walker.global_position + Vector3.UP * EYE_HEIGHT
+    if grab_pending:
+        grab_pending = false
+        grab_or_drop_aimed()
+    if toss_pending:
+        toss_pending = false
+        toss_aimed()
+    if held_part:
+        _update_held_body()
     inspect_target(forward)
 
 
@@ -218,6 +359,12 @@ func _unhandled_input(event: InputEvent) -> void:
             KEY_E:
                 if walking:
                     edit_pending = true
+            KEY_G:
+                if walking:
+                    grab_pending = true
+            KEY_T:
+                if walking:
+                    toss_pending = true
             KEY_F:
                 if walking:
                     stop_walk()

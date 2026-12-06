@@ -19,7 +19,7 @@ from playlatch import cli
 from playlatch.adapters import arkitscenes, polycam, tum_rgbd
 from playlatch.core import glb, room_export
 from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
-from playlatch.core.texture_bake import bake_atlas, pack_uv_atlas
+from playlatch.core.texture_bake import _rasterize, bake_atlas, bake_pbr_maps, compute_corner_tangents, pack_uv_atlas
 from playlatch.tests.test_polycam_adapter import freeze_with_tetrahedra, make_transforms
 
 
@@ -106,6 +106,133 @@ def embedded_png(test, doc, binary):
 
 
 class TextureTests(unittest.TestCase):
+    def test_pbr_maps_corner_ao_and_normal_seams(self):
+        size = 1024
+        faces = [[0, 1, 2], [0, 2, 3]]
+        floor = mesh_part("Floor", [[0, 0, 0], [1.5, 0, 0], [1.5, 2, 0], [0, 2, 0]], faces, [128]*3)
+        side = mesh_part("Side", [[0, 0, 0], [0, 2, 0], [0, 2, 1.5], [0, 0, 1.5]], faces, [128]*3)
+        parts = [floor, side]
+        uv, _ = pack_uv_atlas(parts, texture_size=size)
+        pos, _, face, part = _rasterize(parts, uv, size)
+        valid = face >= 0
+        distance = np.where(part == 0, pos[..., 0], pos[..., 2])
+        atlas = np.full((size, size, 3), 128, np.uint8)
+        # Stripes meet the chart edge, where a Scharr stencil would pick up the gutter.
+        stripe = (part == 1) & (np.indices(valid.shape)[1] % 8 < 4)
+        atlas[part == 1] = 25
+        atlas[stripe] = 230
+        orm, normal, stats = bake_pbr_maps(parts, uv, atlas, texture_size=size)
+        for image in (orm, normal):
+            self.assertEqual(image.shape, atlas.shape)
+            self.assertEqual(image.dtype, np.uint8)
+        ao = orm[..., 0] / 255.
+        corner, open_wall = ao[valid & (distance < 0.15)].mean(), ao[valid & (distance > 0.6)].mean()
+        self.assertLess(corner, open_wall - 0.20)
+        self.assertGreater(open_wall, 0.94)
+        self.assertFalse(orm[..., 2].any())
+        rough = orm[..., 1] / 255.
+        self.assertGreaterEqual(rough.min(), 0.45)
+        self.assertLessEqual(rough.max(), 0.96)
+        self.assertGreater(rough[part == 1].mean(), 0.82)
+        self.assertLess(rough[part == 0].mean(), 0.70)
+        interior = cv2.erode(valid.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        neutral = (normal == [128, 128, 255]).all(axis=2)
+        self.assertTrue(neutral[(part == 0) | ~interior].all())
+        self.assertGreater(np.abs(normal[interior & (part == 1), 0].astype(int) - 128).max(), 30)
+        for key, values in (("ao_range", ao), ("roughness_range", rough)):
+            np.testing.assert_allclose(stats[key], [values[valid].min(), values[valid].max()], atol=0.5 / 255)
+        self.assertEqual(stats["voxel_m"], 0.04)
+        print(f"PBR 1024 corner={corner:.6f} open={open_wall:.6f} bake_s={stats['pbr_bake_s']:.6f}")
+
+    def test_pbr_maps_gltf_encoding_and_tangents(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        raw, frozen, _ = checker_capture(root)
+        room = root / "room"
+        result = export_cli(frozen, raw, room, "--pbr-maps", "--texture-size", "136")
+        self.assertIn("--pbr-maps", (room / "README.md").read_text())
+        self.assertIn("pbr_maps", result["texture_bake"])
+        doc, binary = glb.load_glb(room / "generated" / result["glb"])
+        material, = doc["materials"]
+        self.assertEqual(material["pbrMetallicRoughness"], dict(baseColorTexture=dict(index=0),
+                         metallicRoughnessTexture=dict(index=1), roughnessFactor=1, metallicFactor=0))
+        self.assertEqual(material["occlusionTexture"], dict(index=1, strength=0.85))
+        self.assertEqual(material["normalTexture"], dict(index=2, scale=0.65))
+        self.assertEqual(doc["textures"], [dict(source=i, sampler=0) for i in range(3)])
+        self.assertEqual(len(doc["images"]), 3)
+        for image in doc["images"]:
+            self.assertEqual(image["mimeType"], "image/png")
+            view = doc["bufferViews"][image["bufferView"]]
+            offset = view["byteOffset"]
+            with Image.open(BytesIO(binary[offset:offset + view["byteLength"]])) as png:
+                self.assertEqual((png.format, png.mode, png.size), ("PNG", "RGB", (136, 136)))
+                png.verify()
+
+        def check_frame(doc, binary, sign):
+            attr = doc["meshes"][0]["primitives"][0]["attributes"]
+            self.assertEqual(set(attr), {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT"})
+            acc = doc["accessors"][attr["TANGENT"]]
+            self.assertEqual((acc["type"], acc["componentType"]), ("VEC4", 5126))
+            self.assertEqual(doc["bufferViews"][acc["bufferView"]]["target"], 34962)
+            tangent = glb.array(doc, binary, attr["TANGENT"])
+            normals = glb.array(doc, binary, attr["NORMAL"])
+            np.testing.assert_allclose(np.linalg.norm(tangent[:, :3], axis=1), 1., atol=1e-6)
+            np.testing.assert_allclose((normals * tangent[:, :3]).sum(axis=1), 0., atol=1e-6)
+            np.testing.assert_allclose(tangent[:, 0], sign)
+            np.testing.assert_array_equal(tangent[:, 3], -sign)
+
+        check_frame(doc, binary, 1)
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=64)
+        rgb = np.full((64, 64, 3), 128, np.uint8)
+        path = root / "reflected.glb"
+        room_export.write_mesh(path, [part], np.diag([-1., 1., 1., 1.]), uv_per_part=uv, atlas_rgb=rgb,
+                               normal_rgb=rgb)
+        doc, binary = glb.load_glb(path)
+        self.assertEqual(doc["materials"][0]["normalTexture"]["index"], 1)
+        check_frame(doc, binary, -1)
+        room_export.write_mesh(path, [part], np.eye(4), uv_per_part=uv, atlas_rgb=rgb, orm_rgb=rgb)
+        doc, _ = glb.load_glb(path)
+        self.assertNotIn("TANGENT", doc["meshes"][0]["primitives"][0]["attributes"])
+        for option in ("orm_rgb", "normal_rgb"):
+            with self.assertRaisesRegex(ValueError, "PBR surface maps require atlas_rgb"):
+                room_export.write_mesh(path, [part], np.eye(4), **{option: rgb})
+
+    def test_corner_tangent_fallback(self):
+        # Collapsed UVs on the first face, and a raw tangent parallel to N on the second.
+        p = np.tile(np.eye(3), (2, 1))
+        uv = np.array([[0, 0]] * 3 + [[0, 0], [1, 0], [0, 1]])
+        n = np.vstack((np.eye(3), np.tile(np.array([-1., 1., 0.]) / np.sqrt(2), (3, 1))))
+        tangents = compute_corner_tangents(p, n, uv)
+        self.assertEqual(tangents.dtype, np.dtype("<f4"))
+        np.testing.assert_array_equal(tangents[:, 3], 1)
+        np.testing.assert_allclose(np.linalg.norm(tangents[:, :3], axis=1), 1., atol=1e-6)
+        np.testing.assert_allclose((n * tangents[:, :3]).sum(axis=1), 0., atol=1e-6)
+
+    def test_physics_mode_selection_export(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        raw, frozen, _ = checker_capture(root)
+        room = root / "room"
+        selection = root / "selection.json"
+        mark = dict(name="Panel", fit_stamp=1, outline=[[10, 10], [150, 10], [150, 150], [10, 150]])
+        for mode in ({}, {"physics_mode": "static"}, {"physics_mode": "dynamic"}):
+            selection.write_text(json.dumps(dict(capture="test", parts=[dict(mark, **mode)])))
+            info = export_cli(frozen, raw, room, "--selection", str(selection))
+            doc, _ = glb.load_glb(room / "generated" / info["glb"])
+            _, shell, panel = doc["nodes"]
+            self.assertEqual(shell["extras"], dict(part_id="RoomShell"))
+            expected = dict(part_id="Panel")
+            if mode.get("physics_mode") == "dynamic":
+                expected.update(mode)
+            self.assertEqual(panel["extras"], expected)
+            if not mode:
+                default_glb = info["glb"]
+            if mode.get("physics_mode") == "static":
+                self.assertEqual(info["glb"], default_glb)
+        for value in ("moveable", None, False):
+            selection.write_text(json.dumps(dict(capture="test", parts=[dict(mark, physics_mode=value)])))
+            with self.assertRaisesRegex(ValueError, "Panel: physics_mode must be 'static' or 'dynamic'"):
+                tum_rgbd.export(frozen, raw, room, selection=selection)
+
     def test_checkerboard_and_legacy_export(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         raw, frozen, truth = checker_capture(root)
@@ -536,9 +663,37 @@ func check_room():
 '''
 
 
+@unittest.skipUnless((TRIAL / "first/freeze.json").is_file() and (TRIAL / "raw/lowres_depth.zip").is_file(),
+                     "Requires the frozen 41069021 room and raw observations")
 class CapturedRoomTests(unittest.TestCase):
-    @unittest.skipUnless((TRIAL / "first/freeze.json").is_file() and (TRIAL / "raw/lowres_depth.zip").is_file(),
-                         "Requires the frozen 41069021 room and raw observations")
+    def godot(self):
+        try:
+            return cli.godot_executable(None)
+        except ValueError as exc:
+            self.skipTest(str(exc))
+
+    def test_godot_pbr_maps_import(self):
+        godot = self.godot()
+        work = Path(self.enterContext(TemporaryDirectory()))
+        room = work / "room"
+        result = arkitscenes.export(TRIAL / "first", TRIAL / "raw", room, selection=MARKS,
+                                    textured=True, pbr_maps=True, texture_size=512)
+        self.assertIn("--pbr-maps", (room / "README.md").read_text())
+        print("41069021 PBR 512", result["texture_bake"]["pbr_maps"])
+        script = '''extends SceneTree
+
+func _initialize():
+    var room = load("res://room.tscn").instantiate()
+    var shell: MeshInstance3D = room.get_node("RoomGeometry/RoomShell")
+    var mat := shell.get_active_material(0) as StandardMaterial3D
+    assert(mat != null and mat.ao_enabled and mat.ao_texture != null)
+    assert(mat.roughness_texture != null and mat.normal_enabled and mat.normal_texture != null)
+    print("ROOM_PBR_OK RoomShell AO, roughness, and normal maps present and enabled")
+    room.free()
+    quit()
+'''
+        self.check_import(godot, work, room, script, "ROOM_PBR_OK")
+
     def test_real_room(self):
         work = Path(self.enterContext(TemporaryDirectory()))
         room = work / "room"
@@ -566,10 +721,7 @@ class CapturedRoomTests(unittest.TestCase):
         print(f"41069021 wall_s={elapsed:.6f} export_s={result['export_s']} faces={result['faces']} "
               f"GLB={model.name} bytes={model.stat().st_size} matched_unique {json.dumps(stats, sort_keys=True)}")
 
-        try:
-            godot = cli.godot_executable(None)
-        except ValueError as exc:
-            self.skipTest(str(exc))
+        godot = self.godot()
         wrapper = room / "room.tscn"
         scene = wrapper.read_text().replace('[node name="Room"', '[sub_resource type="SphereShape3D" id="sphere"]\n\n'
                                            '[node name="Room"', 1)
@@ -579,8 +731,11 @@ class CapturedRoomTests(unittest.TestCase):
 [node name="Shape" type="CollisionShape3D" parent="RoomGeometry/DiningTabletop/Trigger"]
 shape = SubResource("sphere")
 ''')
+        self.check_import(godot, work, room, RUNTIME_PROBE, "ROOM_TEXTURE_OK")
+
+    def check_import(self, godot, work, room, script, expected_marker):
         probe = work / "verify.gd"
-        probe.write_text(RUNTIME_PROBE)
+        probe.write_text(script)
         home = work / "home"
         editor = home / "Library/Application Support/Godot"
         editor.mkdir(parents=True)
@@ -606,5 +761,6 @@ shape = SubResource("sphere")
         self.assertIn("4.7.2", version)
         engine("--import")
         output = engine("--quit-after", "240", "--script", probe)
-        marker, = [line for line in output.splitlines() if line.startswith("ROOM_TEXTURE_OK")]
+        self.assertIn(expected_marker, output)
+        marker, = [line for line in output.splitlines() if line.startswith(expected_marker)]
         print(f"Godot {version} headless import and runtime: 0 errors. {marker}")
