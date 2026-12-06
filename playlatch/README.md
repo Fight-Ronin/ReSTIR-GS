@@ -1,6 +1,8 @@
-# PlayLatch room pipeline
+# PlayLatch scene pipeline
 
-PlayLatch reconstructs a room from registered RGB-D observations, exports the selected geometry to a Godot project, and matches authored part edits to a revised GLB.
+PlayLatch reconstructs a 3D scene from registered RGB-D observations or pure-RGB phone video, exports selected geometry to a Godot 4 project, and matches authored part edits across topology revisions.
+
+> **CLI naming note:** Canonical subcommands use concise verbs (`pick`, `export`, `open`, `transfer`, `revise`, `upgrade`, `assetize`, `audit`, `plan`, `build`, `check`). All legacy `*-room` command names and `--room-height-m` remain supported as aliases.
 
 From the repository root, install the core, repair and video dependencies in your active Python environment and check which tools are available.
 
@@ -11,7 +13,7 @@ python -m playlatch doctor
 
 Use `python -m playlatch doctor --json` for machine-readable paths, versions and status. By default the exit code reflects the five core Python dependencies. Add `--strict` to also require the repair and video dependencies, the Depth Anything V2 Small ONNX model, Godot and Blender. Node is informational. To check a model outside the default cache, set `PLAYLATCH_MONO_MODEL` to its path and pass that path to `ingest-video --mono-model` when ingesting.
 
-## Run a room
+## Run a scene
 
 Run these commands from the repository root with the project Python environment active. For ARKitScenes, the `raw` directory must contain `lowres_wide.traj` and the original `lowres_wide.zip`, `lowres_wide_intrinsics.zip`, `lowres_depth.zip`, and `confidence.zip` archives. For a new freeze, install the reconstruction dependencies as well. [Environment setup](tests/README.md)
 
@@ -21,13 +23,13 @@ work=$(mktemp -d)
 marks="$work/selection.json"
 python -m playlatch freeze "$raw" "$work/frozen"
 python -m playlatch score "$raw" "$work/frozen"
-python -m playlatch pick-room "$work/frozen" "$raw" "$marks" --capture-id 41069021
-python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
-    --selection "$marks" --repair --overlay "$work/fit.jpg"
-python -m playlatch open-room "$work/room"
+python -m playlatch pick "$work/frozen" "$raw" "$marks" --capture-id 41069021
+python -m playlatch export "$work/frozen" "$raw" "$work/scene" \
+    --selection "$marks" --repair --textured --pbr-maps --overlay "$work/fit.jpg"
+python -m playlatch open "$work/scene"
 ```
 
-`pick-room` opens the local editor and prints its URL. Browse fit frames, inspect depth gaps in pink, and use the high-risk frame labels to find views near risky review intervals. Add a part, click its outline, and draw any exclusions. Parts claim triangles in list order. For a planar patch, drag a box over the same surface in each contributing frame. **Preview** shows the fitted geometry over the source pixels. **Save selection.json** validates the marks and displays the export command. Press Ctrl-C in the terminal to end the session. Reopening the same selection file restores it for editing.
+`pick` (alias `pick-room`) opens the local editor and prints its URL. Browse fit frames, inspect depth gaps in pink, and use the high-risk frame labels to find views near risky review intervals. Add a part, click its outline, and draw any exclusions. Parts claim triangles in list order. For a planar patch, drag a box over the same surface in each contributing frame. **Preview** shows the fitted geometry over the source pixels. **Save selection.json** validates the marks and displays the export command. Press Ctrl-C in the terminal to end the session. Reopening the same selection file restores it for editing.
 
 For ARKitScenes, the capture ID defaults to the raw directory name. Pass `--capture-id` when the directory has a generic name such as `raw`. Use `--no-browser` to open the printed URL yourself. The default listener uses `127.0.0.1` and an automatically assigned port, configurable with `--host` and `--port`.
 
@@ -44,34 +46,34 @@ To fill small depth gaps and apply six Taubin smoothing iterations, run `python 
 
 Add `--complete-planes` to `freeze` to extend dominant planes into unobserved gaps while preserving measured free space.
 
-To bake calibrated multi-view RGB observations into an embedded PNG texture atlas instead of per-triangle vertex colors, add `--textured` (and optionally `--texture-size 2048`) to `export-room` across ARKitScenes, TUM or Polycam. Textured exports preserve `room_transfer`, authored material overrides, collision shapes and all four preview styles.
+To bake calibrated multi-view RGB observations into an embedded PNG texture atlas instead of per-triangle vertex colors, add `--textured` (and optionally `--texture-size 2048`) to `export` across ARKitScenes, TUM or Polycam. Textured exports preserve `scene_transfer`, authored material overrides, collision shapes and all four preview styles.
 
-Use `export-room` with `--textured --pbr-maps --exposure-align --inpaint-unbaked` to balance exposure across views, fill unobserved texels within each UV chart, and embed fast CPU-baked PBR surface maps (voxel-cone geometric Ambient Occlusion, dielectric Roughness, chart-masked tangent-space Normals, and glTF `TANGENT` attributes). Passing `--pbr-maps` automatically enables `--textured`.
+Use `export` with `--textured --pbr-maps --exposure-align --inpaint-unbaked` to balance exposure across views, fill unobserved texels within each UV chart, and embed fast CPU-baked PBR surface maps (voxel-cone geometric Ambient Occlusion, dielectric Roughness, chart-masked tangent-space Normals, and glTF `TANGENT` attributes). Passing `--pbr-maps` automatically enables `--textured`.
 
-To spawn a selected part as a dynamic `RigidBody3D` prop on room load (driven via `RemoteTransform3D` so its SceneTree path, authored `material_override`, and attached `Area3D` triggers stay intact), set `"physics_mode": "dynamic"` on that part entry in `selection.json`. In Walk mode (**P**), aim at any solid non-shell part and press **E** to slide it aside, **G** to grab/drop it as a dynamic rigid body, or **T** to toss/push it across the room; leaving Walk restores promoted parts and their original static colliders.
+To spawn a selected part as a dynamic `RigidBody3D` prop on scene load (driven via `RemoteTransform3D` so its SceneTree path, authored `material_override`, and attached `Area3D` triggers stay intact), set `"physics_mode": "dynamic"` on that part entry in `selection.json`. In Walk mode (**P**), aim at any solid non-shell part and press **E** to slide it aside, **G** to grab/drop it as a dynamic rigid body, or **T** to toss/push it across the scene; leaving Walk restores promoted parts and their original static colliders.
 
-In a freshly exported room preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
+In a freshly exported scene preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
 
-`python -m playlatch open-room ROOM_DIR [--godot PATH] [--editor] [--import-only]` runs Godot's `--headless --import` before opening the preview. This builds the import cache for new `.glb` files and avoids the “No loader found” error on first launch after export or revision. Use `--editor` to author the room in Godot or `--import-only` to prepare the cache and exit. The command checks `--godot`, the `GODOT` environment variable, the checkout's `outputs/tools/Godot.app/Contents/MacOS/Godot`, then `godot` on `PATH`.
+`python -m playlatch open SCENE_DIR [--godot PATH] [--editor] [--import-only]` runs Godot's `--headless --import` before opening the preview. This builds the import cache for new `.glb` files and avoids the “No loader found” error on first launch after export or revision. Use `--editor` to author the scene in Godot or `--import-only` to prepare the cache and exit. The command checks `--godot`, the `GODOT` environment variable, the checkout's `outputs/tools/Godot.app/Contents/MacOS/Godot`, then `godot` on `PATH`.
 
 To transfer an edit, supply the original and revised GLB paths and a JSON object keyed by selected part name. The resulting manifest records the recipient node indices, matching evidence, and any required confirmation.
 
 ```sh
-python -m playlatch transfer-room "$v2_glb" "$marks" "$raw" \
+python -m playlatch transfer "$v2_glb" "$marks" "$raw" \
     --v1-glb "$v1_glb" --edits "$edits_json" --output "$work/manifest.json"
 ```
 
 ## TUM RGB-D input
 
-`freeze`, `score`, `pick-room`, `export-room`, `transfer-room`, `revise-room`, `upgrade-room`, `brief-part` and `assetize-room` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
+`freeze`, `score`, `pick`, `export`, `transfer`, `revise`, `upgrade`, `brief-part`, `assetize`, `audit`, `render-qa` and `build` accept `--format auto|arkit|tum|polycam` and default to automatic detection. For TUM, pass the extracted sequence directory, its `.tgz` or `.tar.gz` archive, or a directory containing one TUM archive. The three indices `rgb.txt`, `depth.txt` and `groundtruth.txt` belong together at the sequence root. An archive can place them inside one enclosing directory. The default TUM capture ID is the sequence directory name, or the archive basename for a flat archive. Archive reads use temporary disk space for the unpacked sequence.
 
 ```sh
 raw=outputs/playlatch/freiburg1-room/source/room.tgz
 work=$(mktemp -d)
 python -m playlatch freeze "$raw" "$work/frozen" --format tum
 python -m playlatch score "$raw" "$work/frozen" --format tum
-python -m playlatch pick-room "$work/frozen" "$raw" "$work/selection.json"
-python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "$work/selection.json"
+python -m playlatch pick "$work/frozen" "$raw" "$work/selection.json"
+python -m playlatch export "$work/frozen" "$raw" "$work/scene" --selection "$work/selection.json"
 ```
 
 Each RGB exposure uses the nearest depth image and ground-truth pose within 20 ms. Depth PNGs store unsigned 16-bit values at 5,000 units per metre, with zero for missing measurements. Sequence and archive names identify Freiburg 1, 2 and 3 calibration. Other names use the ROS pinhole default scaled to the image size. [TUM RGB camera calibration](https://cvg.cit.tum.de/_media/teaching/ss2023/mvg2023/material/chapter04_camera_calibration.pdf#page=13)
@@ -116,8 +118,8 @@ raw=/path/to/iphone-capture.zip
 work=$(mktemp -d)
 python -m playlatch freeze "$raw" "$work/frozen" --format polycam
 python -m playlatch score "$raw" "$work/frozen"
-python -m playlatch pick-room "$work/frozen" "$raw" "$work/selection.json"
-python -m playlatch export-room "$work/frozen" "$raw" "$work/room" --selection "$work/selection.json"
+python -m playlatch pick "$work/frozen" "$raw" "$work/selection.json"
+python -m playlatch export "$work/frozen" "$raw" "$work/scene" --selection "$work/selection.json"
 
 # The same workflow accepts a directory containing transforms.json and depth PNGs.
 python -m playlatch freeze /path/to/transforms-capture "$work/transforms-frozen" --format auto
@@ -128,24 +130,24 @@ python -m playlatch freeze /path/to/transforms-capture "$work/transforms-frozen"
 Without a LiDAR sensor (for example, using a standard Samsung, Pixel or DSLR video or photo folder), convert an RGB video (`.mp4`/`.mov`/`.mkv`) or directory of photos into a calibrated `transforms.json` + 16-bit depth capture using OpenCV and CPU `pycolmap` (no `ffmpeg` or GPU required):
 
 ```sh
-python -m playlatch ingest-video /path/to/room.mp4 "$work/capture" --max-frames 48 --room-height-m 2.6
+python -m playlatch ingest-video /path/to/scene.mp4 "$work/capture" --max-frames 48 --scene-height-m 2.6 --level-from-depth
 python -m playlatch freeze "$work/capture" "$work/frozen" --complete-holes --smooth 4
-python -m playlatch pick-room "$work/frozen" "$work/capture" "$work/selection.json"
-python -m playlatch export-room "$work/frozen" "$work/capture" "$work/room" \
-    --selection "$work/selection.json" --textured --texture-size 2048
-python -m playlatch open-room "$work/room"
+python -m playlatch pick "$work/frozen" "$work/capture" "$work/selection.json"
+python -m playlatch export "$work/frozen" "$work/capture" "$work/scene" \
+    --selection "$work/selection.json" --textured --pbr-maps --texture-size 2048
+python -m playlatch open "$work/scene"
 ```
 
-`ingest-video` selects the sharpest frame per time bucket to drop motion blur, recovers distortion-free pinhole poses via `pycolmap`, levels camera-up to `+Z`, and scales to `--room-height-m` (or an explicit `--scale-meters`). With `onnxruntime` and the cached Depth Anything V2 Small ONNX model (`--depth-backend auto|mono-sfm`, or `--mono-model PATH`), it aligns dense per-frame relative inverse depth to the SfM sparse 3D points with multi-view contradiction filtering; otherwise it falls back cleanly to CPU stereo (`--depth-backend stereo`) or accepts precomputed 16-bit millimetre maps via `--depth-dir`.
+`ingest-video` selects the sharpest frame per time bucket to drop motion blur, recovers distortion-free pinhole poses via `pycolmap`, levels camera-up to `+Z` (with optional `--level-from-depth` gravity refinement from dense surface normals), and scales to `--scene-height-m` (or an explicit `--scale-meters`). With `onnxruntime` and the cached Depth Anything V2 Small ONNX model (`--depth-backend auto|mono-sfm`, or `--mono-model PATH`), it aligns dense per-frame relative inverse depth to the SfM sparse 3D points with multi-view contradiction filtering; otherwise it falls back cleanly to CPU stereo (`--depth-backend stereo`) or accepts precomputed 16-bit millimetre maps via `--depth-dir`.
 
 ## Upgrade scanned parts to low-poly
 
-`upgrade-room` replaces rough selected `v1` scan parts with verified low-poly `v2` meshes, normalizes each upgraded part's pivot to its base center, and scores every candidate across calibrated multi-view RGB-D depth, silhouette IoU, free-space consistency, and `room_transfer` acceptance. Pass `--candidate PART=PATH.glb` (repeatable) to evaluate externally generated meshes (e.g., from Blender `bpy` scripts or 3D generators) through the same verifier.
+`upgrade` (alias `upgrade-room`) replaces rough selected `v1` scan parts with verified low-poly `v2` meshes, normalizes each upgraded part's pivot to its base center, and scores every candidate across calibrated multi-view RGB-D depth, silhouette IoU, free-space consistency, and `scene_transfer` acceptance. Pass `--candidate PART=PATH.glb` (repeatable) to evaluate externally generated meshes (e.g., from Blender `bpy` scripts or 3D generators) through the same verifier.
 
 ```sh
-python -m playlatch upgrade-room "$v1_glb" "$marks" "$raw" "$v2_glb" \
+python -m playlatch upgrade "$v1_glb" "$marks" "$raw" "$v2_glb" \
     --heal-floor --overlay "$work/upgrade.png" --report "$work/upgrade.json"
-python -m playlatch revise-room "$work/room" "$v2_glb" "$marks" "$raw"
+python -m playlatch revise "$work/scene" "$v2_glb" "$marks" "$raw"
 ```
 
 ### Upgrade & Publish in Godot
@@ -179,10 +181,10 @@ python -m playlatch rebake-parts "$v2_glb" "$raw" "$work/v2-textured.glb" \
 
 ### Repair generated assets with RGB-D feedback
 
-`assetize-room` reads the installed room's v1 mesh, writes a metric brief for each physical part, and verifies each round of candidates against the capture. The following command lets a local generator repair rejected parts and publishes the consolidated GLB through the room's revision gate.
+`assetize` (alias `assetize-room`) reads the installed scene's v1 mesh, writes a metric brief for each physical part, and verifies each round of candidates against the capture. The following command lets a local generator repair rejected parts and publishes the consolidated GLB through the scene's revision gate.
 
 ```sh
-python -m playlatch assetize-room "$work/room" "$marks" "$raw" --parts "$part" \
+python -m playlatch assetize "$work/scene" "$marks" "$raw" --parts "$part" \
     --command-provider 'python generate_part.py' --work-dir "$work/assetize" \
     --output-glb "$work/v2.glb" --report "$work/assetize.json" --publish
 ```
@@ -193,11 +195,11 @@ By default, an external candidate converges when the verifier accepts it and its
 
 `--rebake-uv auto` preserves upgraded parts with an artist base-color texture and bakes capture photos onto untextured upgrades at 1024 px. Use `always` to rebake every upgrade, `never` to skip baking, or `--rebake-size` to change the resolution. Omit `--publish` to inspect the final GLB before installation.
 
-## Publish a room revision
+## Publish a scene revision
 
 ```sh
-python -m playlatch revise-room "$work/room" "$v2_glb" "$marks" "$raw" --edits "$edits_json"
-python -m playlatch open-room "$work/room"
+python -m playlatch revise "$work/scene" "$v2_glb" "$marks" "$raw" --edits "$edits_json"
+python -m playlatch open "$work/scene"
 ```
 
 The edit file maps source selection names to changes. This example colors the tabletop cyan and moves it half a metre along the positive X axis.
@@ -225,8 +227,8 @@ python -m playlatch check-room "$work/frozen" "$raw" "$work/review" --godot godo
 | Path | Responsibility |
 | --- | --- |
 | `cli.py` | Arguments and dispatch for the public commands |
-| `core/` | Metric observations, reconstruction, visibility, GLB I/O, room export, low-poly upgrading and edit matching |
-| `frontends/` | Multi-view part selection, RGBA cutouts and external mesh candidate providers |
+| `core/` | Metric observations, reconstruction, visibility, GLB I/O, `scene_export`, `scene_package`, `scene_upgrade` and `scene_transfer` |
+| `frontends/` | Multi-view part selection, RGBA cutouts, `scene_audit` / `scene_plan` / `build_scene`, `render_qa`, and external/cloud mesh candidate providers |
 | `adapters/arkitscenes.py` | Raw archive reader, calibration, freeze verification and ARKitScenes room conventions |
 | `adapters/tum_rgbd.py` | TUM directory and archive reader, timestamp registration, rectification and room commands |
 | `adapters/polycam.py` | Polycam Raw and Nerfstudio `transforms.json` reader, calibration and room commands |

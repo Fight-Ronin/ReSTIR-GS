@@ -1,6 +1,6 @@
 # PlayLatch
 
-**Turn real-world RGB-D captures or pure phone RGB videos into playable, physically interactive, non-destructively editable Godot 4 rooms.**
+**Turn real-world RGB-D captures or pure phone RGB videos into playable, physically interactive, non-destructively editable Godot 4 scenes.**
 
 [![PlayLatch CI](https://github.com/Fight-Ronin/ReSTIR-GS/actions/workflows/ci.yml/badge.svg)](https://github.com/Fight-Ronin/ReSTIR-GS/actions/workflows/ci.yml)
 [![Live 3D Web Demo](https://img.shields.io/badge/Live_3D_Demo-WebGL2_PBR-38bdf8?logo=webgl)](https://fight-ronin.github.io/ReSTIR-GS/)
@@ -34,9 +34,9 @@ Every solid non-shell part can be marked `"physics_mode": "dynamic"` in `selecti
 
 - **Multi-Modal Metric Ingest** — Supports **ARKitScenes**, **TUM RGB-D**, **Polycam Raw / Nerfstudio `transforms.json`**, and **pure-RGB phone video / photo folders** (`ingest-video` via OpenCV + CPU `pycolmap` SfM + cached CPU Depth Anything V2 Small ONNX aligned to sparse SfM tracks — zero `ffmpeg` or GPU required).
 - **Texture Bake 2.0 + Baked PBR Maps (`--pbr-maps`)** — Two-tier visibility-gated multi-view baking with exposure alignment (`--exposure-align`), harmonic chart inpainting (`--inpaint-unbaked`), optional `xatlas` UV packing (`--uv-packer`), 50° crease-aware smooth normals, plus fast CPU-baked **ORM (Voxel-Cone AO / Roughness / Metallic)** + **Tangent-Space Normal** maps and glTF `TANGENT` attributes.
-- **Interactive Godot 4 Room & Physics** — Walkable collision shells, `RemoteTransform3D`-driven dynamic `RigidBody3D` props (`G` grab/drop, `T` toss/push, `E` move aside, `P` walk, `1–4` live styles, `C` confirm split), plus a **Godot EditorPlugin** and **Blender 4.x / 5.3 companion add-on** for round-trip authoring.
-- **Closed-Loop Assetization & RGB-D Verifier 2.0 (`assetize-room`)** — Upgrades rough scanned furniture using parametric recipes, local asset libraries, custom scripts, or cloud Image-to-3D providers (`fal`, `tripo`, `meshy`), verifying every candidate against calibrated RGB-D depth, silhouette IoU, and observed free space with diagnostic feedback loops and HD UV re-baking (`rebake-parts`).
-- **Source-Backed Cross-Topology Edit Transfer (`transfer-room` / `revise-room`)** — Replays authored material overrides, transforms, and gameplay nodes across decimation, renaming, splitting (with explicit confirmation), and blocks unsafe shell merges with zero spill.
+- **Interactive Godot 4 Scene & Physics** — Walkable collision shells, `RemoteTransform3D`-driven dynamic `RigidBody3D` props (`G` grab/drop, `T` toss/push, `E` move aside, `P` walk, `1–4` live styles, `C` confirm split), plus a **Godot EditorPlugin** and **Blender 4.x / 5.3 companion add-on** for round-trip authoring.
+- **Closed-Loop Assetization & RGB-D Verifier 2.0 (`assetize` / `build`)** — Audits and plans scenes (`audit`, `plan`), upgrades rough scanned parts using parametric recipes, local asset libraries, custom scripts, or cloud Image-to-3D providers (`fal`, `tripo`, `meshy`), verifies every candidate against calibrated RGB-D depth, silhouette IoU, and observed free space with diagnostic feedback loops and HD UV re-baking (`rebake-parts`), and renders pixel-aligned before/after QA sheets (`render-qa`).
+- **Source-Backed Cross-Topology Edit Transfer (`transfer` / `revise`)** — Replays authored material overrides, transforms, and gameplay nodes across decimation, renaming, splitting (with explicit confirmation), and blocks unsafe shell merges with zero spill.
 
 ---
 
@@ -53,21 +53,23 @@ python -m playlatch doctor
 ### From a Pure-RGB Phone Video (No LiDAR or GPU Required)
 ```sh
 work=$(mktemp -d)
-python -m playlatch ingest-video /path/to/room.mp4 "$work/capture" --max-frames 48 --room-height-m 2.6
+python -m playlatch ingest-video /path/to/scene.mp4 "$work/capture" --max-frames 48 --scene-height-m 2.6 --level-from-depth
 python -m playlatch freeze "$work/capture" "$work/frozen" --complete-holes --complete-planes --smooth 4
-python -m playlatch export-room "$work/frozen" "$work/capture" "$work/room" \
+python -m playlatch export "$work/frozen" "$work/capture" "$work/scene" \
     --textured --pbr-maps --exposure-align --inpaint-unbaked --texture-size 2048
-python -m playlatch open-room "$work/room"
+python -m playlatch open "$work/scene"
 ```
 
 ### From an RGB-D Capture (ARKitScenes / TUM / Polycam / `transforms.json`)
 ```sh
 python -m playlatch freeze "$raw" "$work/frozen" --complete-holes --complete-planes --smooth 4
-python -m playlatch pick-room "$work/frozen" "$raw" "$work/selection.json"
-python -m playlatch export-room "$work/frozen" "$raw" "$work/room" \
+python -m playlatch pick "$work/frozen" "$raw" "$work/selection.json"
+python -m playlatch export "$work/frozen" "$raw" "$work/scene" \
     --selection "$work/selection.json" --repair --textured --pbr-maps --exposure-align --inpaint-unbaked
-python -m playlatch open-room "$work/room"
+python -m playlatch open "$work/scene"
 ```
+
+> Legacy `*-room` subcommands (e.g. `export-room`, `pick-room`, `open-room`, `assetize-room`) and `--room-height-m` remain supported as backward-compatible aliases.
 
 See the complete CLI guide in [playlatch/README.md](playlatch/README.md) and Godot controls / embedding instructions in [examples/arkit_room/README.md](examples/arkit_room/README.md).
 
@@ -91,10 +93,10 @@ Measured end-to-end on real captures with cold Godot 4.7.2 imports and Blender 5
 
 | Path | Contents |
 | --- | --- |
-| [playlatch/core](playlatch/core/) | 100% scene-agnostic reconstruction, UV/PBR baking, room export, verifier & edit matching |
+| [playlatch/core](playlatch/core/) | 100% scene-agnostic reconstruction, UV/PBR baking, `scene_export`, `scene_upgrade` verifier & `scene_transfer` matching |
 | [playlatch/adapters](playlatch/adapters/) | ARKitScenes, TUM RGB-D, Polycam / `transforms.json`, and pure-RGB video ingest |
-| [playlatch/frontends](playlatch/frontends/) | Multi-view auto-selection, candidate providers (local/HTTP/Fal/Tripo/Meshy), closed-loop `assetize-room` |
-| [examples/arkit_room](examples/arkit_room/) | Godot 4 room template, dynamic `RigidBody3D` collision, Walk review, 4-style shaders & EditorPlugin |
+| [playlatch/frontends](playlatch/frontends/) | Multi-view auto-selection, `scene_audit` / `scene_plan` / `build_scene`, candidate providers (local/HTTP/Fal/Tripo/Meshy), closed-loop `assetize`, and `render-qa` |
+| [examples/arkit_room](examples/arkit_room/) | Godot 4 scene template, dynamic `RigidBody3D` collision, Walk review, 4-style shaders & EditorPlugin |
 | [examples/blender_addon](examples/blender_addon/) | Single-file Blender 4.x / 5.3 round-trip bridge add-on |
 | [playlatch/checks](playlatch/checks/) | Smoke runner, cross-modal benchmark suite, and Blender/Godot transfer verifier |
 | [playlatch/tests](playlatch/tests/README.md) | Unit, adapter, PBR, dynamic physics, revision, and GPU style regression tests |
