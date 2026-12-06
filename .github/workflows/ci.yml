@@ -1,0 +1,45 @@
+name: PlayLatch CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Core, Adapter & CLI Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install PlayLatch with repair extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[repair]"
+
+      - name: Verify environment diagnostics
+        run: |
+          python -m playlatch doctor
+          python -m playlatch doctor --json
+
+      - name: Verify scene-agnostic core boundary and full test suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m unittest playlatch/tests/test_core_scene_agnostic.py -v
+          python -m unittest discover -s playlatch/tests -p "test_*.py" -v

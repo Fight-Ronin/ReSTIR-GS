@@ -46,7 +46,9 @@ Add `--complete-planes` to `freeze` to extend dominant planes into unobserved ga
 
 To bake calibrated multi-view RGB observations into an embedded PNG texture atlas instead of per-triangle vertex colors, add `--textured` (and optionally `--texture-size 2048`) to `export-room` across ARKitScenes, TUM or Polycam. Textured exports preserve `room_transfer`, authored material overrides, collision shapes and all four preview styles.
 
-Use `export-room` with `--textured --exposure-align --inpaint-unbaked` to balance exposure across views and fill unobserved texels within each UV chart.
+Use `export-room` with `--textured --pbr-maps --exposure-align --inpaint-unbaked` to balance exposure across views, fill unobserved texels within each UV chart, and embed fast CPU-baked PBR surface maps (voxel-cone geometric Ambient Occlusion, dielectric Roughness, chart-masked tangent-space Normals, and glTF `TANGENT` attributes). Passing `--pbr-maps` automatically enables `--textured`.
+
+To spawn a selected part as a dynamic `RigidBody3D` prop on room load (driven via `RemoteTransform3D` so its SceneTree path, authored `material_override`, and attached `Area3D` triggers stay intact), set `"physics_mode": "dynamic"` on that part entry in `selection.json`. In Walk mode (**P**), aim at any solid non-shell part and press **E** to slide it aside, **G** to grab/drop it as a dynamic rigid body, or **T** to toss/push it across the room; leaving Walk restores promoted parts and their original static colliders.
 
 In a freshly exported room preview, press **1** for Clean PBR, **2** for Cel / Toon, **3** for Painterly / Kuwahara or **4** for Retro PS1 / Lo-Fi. Switching styles works during route playback, free camera and Walk, including on parts with authored material overrides.
 
