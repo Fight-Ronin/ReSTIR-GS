@@ -112,7 +112,7 @@ async function fetch(path, options) {
   const click=(shiftKey=false)=>canvas.onpointerdown({isPrimary:true,button:0,clientX:10,clientY:12,shiftKey});
   tool.value="draw"; showFrame(1); photo={};
   await click(true);
-  assert.deepEqual(wandBody,{stamp:7,x:5,y:6,mode:"object"});
+  assert.deepEqual(wandBody,{stamp:7,x:5,y:6,mode:"object",name:"Part 1"});
   assert.equal(m.fit_stamp,7); assert.deepEqual(m.outline,wandReply.outline);
   el("undo").onclick(); await click();
   assert.deepEqual(m.outline,[[1,1],[9,1],[5,6]]);
