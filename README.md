@@ -13,7 +13,12 @@ Traditional 3D scan-to-engine workflows break the moment you clean up geometry: 
 
 ## Visual Showcase (Real Godot 4.7.2 Metal 4.0 Forward+ Renders)
 
-### Live Multi-Style Rendering on a 24k-Tri Playable Room (2048² HD Atlas + Baked PBR)
+### Live Walkthrough & Real-Time `1–4` Style Switching (Closed Envelope + 2048² HD PBR)
+Real-time Metal 4.0 playback on a 29k-triangle PlayLatch room (`--complete-holes --envelope-planes --textured --pbr-maps --exposure-align --inpaint-unbaked`):
+
+![PlayLatch Live Walkthrough and 4 Styles Teaser](docs/showcase/playlatch_teaser.webp)
+
+### Live Multi-Style Rendering on a 29k-Tri Playable Room (2048² HD Atlas + Baked PBR)
 Press **`1`–`4`** live during route playback, free camera, or first-person Walk without altering authored materials, colliders, or gameplay triggers:
 
 ![PlayLatch 4 Live Styles on Replica room0](docs/showcase/replica_4styles_grid.jpg)

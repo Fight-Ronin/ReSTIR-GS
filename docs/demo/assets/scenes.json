@@ -350,24 +350,24 @@
           "fov": 59.12
         }
       ],
-      "src_bytes": 8367328,
-      "web_bytes": 4847900,
+      "src_bytes": 8179652,
+      "web_bytes": 5509744,
       "bounds_min": [
-        -0.8804,
-        -1.524,
+        -1.0382,
+        -1.6411,
         -3.4944
       ],
       "bounds_max": [
-        6.8841,
-        1.2732,
-        1.1845
+        6.8844,
+        1.4009,
+        1.2801
       ],
       "parts": [
         {
           "name": "RoomShell",
           "part_id": "RoomShell",
           "visual_only": false,
-          "triangles": 23999
+          "triangles": 29378
         }
       ]
     },
