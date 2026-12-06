@@ -3,6 +3,9 @@
 **Turn real-world RGB-D captures or pure phone RGB videos into playable, physically interactive, non-destructively editable Godot 4 rooms.**
 
 [![PlayLatch CI](https://github.com/Fight-Ronin/ReSTIR-GS/actions/workflows/ci.yml/badge.svg)](https://github.com/Fight-Ronin/ReSTIR-GS/actions/workflows/ci.yml)
+[![Live 3D Web Demo](https://img.shields.io/badge/Live_3D_Demo-WebGL2_PBR-38bdf8?logo=webgl)](https://fight-ronin.github.io/ReSTIR-GS/)
+
+> **Try it in your browser (zero install):** Open the [Live WebGL2 PBR Demo](https://fight-ronin.github.io/ReSTIR-GS/) (or run `python3 -m http.server -d docs/demo 8765` locally) to explore Replica `room0` (2048² HD PBR) & ARKit `41069021`, inspect baked **Voxel AO / Roughness / Normal** maps live, switch **1–4 real-time art styles**, and **toss / re-finish** editable furniture parts.
 
 Traditional 3D scan-to-engine workflows break the moment you clean up geometry: re-exporting a room after decimation, part renaming, splitting, or AI assetization silently wipes out authored materials, scripts, `Area3D` gameplay triggers, and physics setups. **PlayLatch** couples a **100% scene-agnostic metric core** with calibrated multi-view texture & PBR baking, `RemoteTransform3D`-driven `RigidBody3D` physics props, and **source-backed cross-topology edit transfer** so your authored Godot scene survives every geometry revision cleanly.
 

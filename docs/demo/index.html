@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PlayLatch · Interactive 3D Room Demo</title>
+  <style>
+    :root {
+      --bg: #0f141c;
+      --panel: rgba(16, 22, 31, 0.80);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #edf2f7;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.18);
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+    }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+
+    .hud {
+      position: fixed; pointer-events: none; z-index: 10;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .hud-top-left { top: 16px; left: 16px; max-width: 420px; }
+    .hud-top-right { top: 16px; right: 16px; align-items: flex-end; max-width: 340px; }
+    .hud-bottom {
+      bottom: 16px; left: 50%; transform: translateX(-50%);
+      flex-direction: row; flex-wrap: wrap; justify-content: center;
+      max-width: calc(100vw - 32px);
+    }
+
+    .card {
+      pointer-events: auto;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .badge {
+      font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .sub { margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    .label {
+      font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--muted); margin-bottom: 5px; display: block;
+    }
+    button {
+      appearance: none; border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.05); color: var(--text);
+      font-size: 12px; font-weight: 500; padding: 6px 10px; border-radius: 8px;
+      cursor: pointer; transition: all 0.14s ease;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.13); border-color: rgba(255, 255, 255, 0.25); }
+    button.active {
+      background: var(--accent-soft); color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.55); font-weight: 600;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .swatch {
+      width: 24px; height: 24px; border-radius: 50%; padding: 0;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+    }
+    .swatch.active { border-color: #ffffff; transform: scale(1.1); }
+
+    .stats { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .stats strong { color: var(--text); }
+
+    #partCard { display: none; }
+    #partCard.visible { display: block; }
+
+    #loading {
+      position: fixed; inset: 0; z-index: 30;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: rgba(15, 20, 28, 0.92); backdrop-filter: blur(8px);
+      gap: 10px; transition: opacity 0.25s ease;
+    }
+    #loading.hidden { opacity: 0; pointer-events: none; }
+    .spinner {
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 3px solid rgba(255, 255, 255, 0.15); border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .keys {
+      font-size: 11px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap;
+      align-items: center;
+    }
+    kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px;
+      padding: 1px 5px; border-radius: 4px; background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.18); color: var(--text);
+    }
+    a.repo-link { color: var(--accent); text-decoration: none; font-size: 12px; font-weight: 500; }
+    a.repo-link:hover { text-decoration: underline; }
+    @media (max-width: 900px) {
+      .hud-top-left { max-width: calc(50vw - 20px); }
+      .hud-top-right { max-width: calc(50vw - 20px); }
+      .card { padding: 8px 10px; }
+      button { font-size: 11px; padding: 4px 7px; }
+      .sub { display: none; }
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <div id="loading">
+    <div class="spinner"></div>
+    <div id="loadingText" style="font-size:13px; color:#cbd5e1;">Loading PlayLatch PBR Room…</div>
+  </div>
+
+  <div class="hud hud-top-left">
+    <div class="card">
+      <div class="brand">
+        <h1>PlayLatch</h1>
+        <span class="badge">Live WebGL2 PBR</span>
+        <a class="repo-link" href="https://github.com/Fight-Ronin/ReSTIR-GS" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+      <p class="sub" id="sceneSubtitle">Real-world RGB-D / video captures → editable PBR 3D rooms.</p>
+      <div class="row" id="sceneButtons"></div>
+    </div>
+
+    <div class="card" id="partCard">
+      <span class="label">Selected Editable Part</span>
+      <div class="stats" id="partInfo">—</div>
+      <div class="row">
+        <button id="btnMove">E · Move Aside</button>
+        <button id="btnToss">T · Toss (Gravity)</button>
+        <button id="btnResetPart">R · Reset</button>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <span style="font-size:11px; color:var(--muted); margin-right:2px;">Finish:</span>
+        <button class="swatch active" data-finish="captured" title="Captured PBR" style="background:linear-gradient(135deg,#cbd5e1,#64748b);"></button>
+        <button class="swatch" data-finish="teal" title="Teal Matte" style="background:#2299aa;"></button>
+        <button class="swatch" data-finish="walnut" title="Warm Walnut" style="background:#7c4d2b;"></button>
+        <button class="swatch" data-finish="slate" title="Brushed Slate" style="background:#334155;"></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="hud hud-top-right">
+    <div class="card">
+      <span class="label">1–4 Live Art Style</span>
+      <div class="row" style="margin-top:0;" id="styleButtons">
+        <button data-style="0" class="active">1 · Clean PBR</button>
+        <button data-style="1">2 · Cel / Toon</button>
+        <button data-style="2">3 · Painterly</button>
+        <button data-style="3">4 · Retro PS1</button>
+      </div>
+      <span class="label" style="margin-top:10px;">PBR Channel Inspector (WP-7A)</span>
+      <div class="row" style="margin-top:0;" id="channelButtons">
+        <button data-channel="pbr" class="active">Final PBR</button>
+        <button data-channel="albedo">Albedo</button>
+        <button data-channel="ao">Voxel AO</button>
+        <button data-channel="roughness">Roughness</button>
+        <button data-channel="normal">Normal</button>
+        <button data-channel="wire">Wireframe</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="label">Camera &amp; Route</span>
+      <div class="row" style="margin-top:0;">
+        <button id="btnPlay">Space · Play Route</button>
+        <button id="btnPrev">←</button>
+        <button id="btnNext">→</button>
+        <button id="btnResetCam">Reset View</button>
+      </div>
+      <div class="stats" id="camStats" style="margin-top:7px;">Frame 0 / 0 · Orbit / WASD Fly</div>
+    </div>
+  </div>
+
+  <div class="hud hud-bottom">
+    <div class="card keys">
+      <span><kbd>Drag</kbd> Orbit / Look</span>
+      <span><kbd>WASD</kbd> + <kbd>Q/E</kbd> Fly</span>
+      <span><kbd>Click</kbd> Select Part</span>
+      <span><kbd>1–4</kbd> Styles</span>
+      <span><kbd>Space</kbd> Play Route</span>
+      <span><kbd>T</kbd> Toss Part</span>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+    const canvas = document.getElementById('viewport');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.02;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#273240');
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.03, 60);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.maxDistance = 14;
+    controls.minDistance = 0.25;
+
+    // Neutral architectural lighting so baked AO + Normal maps read crisply
+    const hemi = new THREE.HemisphereLight(0xf6f8ff, 0x3b3a36, 1.35);
+    scene.add(hemi);
+    const keyLight = new THREE.DirectionalLight(0xfffaf0, 1.15);
+    keyLight.position.set(3.5, 6.0, 2.5);
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0xcfe0ff, 0.55);
+    fillLight.position.set(-4.0, 3.0, -3.0);
+    scene.add(fillLight);
+
+    // Custom PlayLatch 4-style Post-Processing ShaderPass
+    const PlayLatchStyleShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+        uStyle: { value: 0 },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform vec2 uResolution;
+        uniform int uStyle;
+        varying vec2 vUv;
+
+        float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+        float bayer4(vec2 p) {
+          int x = int(mod(p.x, 4.0));
+          int y = int(mod(p.y, 4.0));
+          int idx = y * 4 + x;
+          float m[16];
+          m[0]=0.0; m[1]=8.0; m[2]=2.0; m[3]=10.0;
+          m[4]=12.0; m[5]=4.0; m[6]=14.0; m[7]=6.0;
+          m[8]=3.0; m[9]=11.0; m[10]=1.0; m[11]=9.0;
+          m[12]=15.0; m[13]=7.0; m[14]=13.0; m[15]=5.0;
+          for (int i = 0; i < 16; i++) {
+            if (i == idx) return (m[i] + 0.5) / 16.0;
+          }
+          return 0.5;
+        }
+
+        void main() {
+          vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+          if (uStyle == 0) {
+            gl_FragColor = texture2D(tDiffuse, vUv);
+            return;
+          }
+          if (uStyle == 1) {
+            // Cel / Toon: luminance banding + Sobel ink edges
+            vec3 c = texture2D(tDiffuse, vUv).rgb;
+            float gx = -luma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, -1.0)).rgb)
+                       -2.0 * luma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, 0.0)).rgb)
+                       -luma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, 1.0)).rgb)
+                       +luma(texture2D(tDiffuse, vUv + texel * vec2(1.0, -1.0)).rgb)
+                       +2.0 * luma(texture2D(tDiffuse, vUv + texel * vec2(1.0, 0.0)).rgb)
+                       +luma(texture2D(tDiffuse, vUv + texel * vec2(1.0, 1.0)).rgb);
+            float gy = -luma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, -1.0)).rgb)
+                       -2.0 * luma(texture2D(tDiffuse, vUv + texel * vec2(0.0, -1.0)).rgb)
+                       -luma(texture2D(tDiffuse, vUv + texel * vec2(1.0, -1.0)).rgb)
+                       +luma(texture2D(tDiffuse, vUv + texel * vec2(-1.0, 1.0)).rgb)
+                       +2.0 * luma(texture2D(tDiffuse, vUv + texel * vec2(0.0, 1.0)).rgb)
+                       +luma(texture2D(tDiffuse, vUv + texel * vec2(1.0, 1.0)).rgb);
+            float edge = smoothstep(0.16, 0.42, sqrt(gx * gx + gy * gy));
+            float l = max(luma(c), 1e-4);
+            float ql = floor(l * 5.5 + 0.35) / 5.5;
+            vec3 toon = clamp(c * (ql / l) * 1.06, 0.0, 1.0);
+            gl_FragColor = vec4(mix(toon, vec3(0.07, 0.08, 0.11), edge * 0.88), 1.0);
+            return;
+          }
+          if (uStyle == 2) {
+            // Painterly / 4-quadrant Kuwahara filter (radius 3)
+            vec3 mean[4];
+            vec3 sq[4];
+            for (int k = 0; k < 4; k++) { mean[k] = vec3(0.0); sq[k] = vec3(0.0); }
+            for (int dy = -3; dy <= 0; dy++) {
+              for (int dx = -3; dx <= 0; dx++) {
+                vec3 s0 = texture2D(tDiffuse, vUv + vec2(float(dx), float(dy)) * texel).rgb;
+                vec3 s1 = texture2D(tDiffuse, vUv + vec2(float(-dx), float(dy)) * texel).rgb;
+                vec3 s2 = texture2D(tDiffuse, vUv + vec2(float(dx), float(-dy)) * texel).rgb;
+                vec3 s3 = texture2D(tDiffuse, vUv + vec2(float(-dx), float(-dy)) * texel).rgb;
+                mean[0] += s0; sq[0] += s0 * s0;
+                mean[1] += s1; sq[1] += s1 * s1;
+                mean[2] += s2; sq[2] += s2 * s2;
+                mean[3] += s3; sq[3] += s3 * s3;
+              }
+            }
+            float minVar = 1e9;
+            vec3 best = vec3(0.0);
+            for (int k = 0; k < 4; k++) {
+              vec3 m = mean[k] / 16.0;
+              vec3 v = abs(sq[k] / 16.0 - m * m);
+              float s = v.r + v.g + v.b;
+              if (s < minVar) { minVar = s; best = m; }
+            }
+            gl_FragColor = vec4(best, 1.0);
+            return;
+          }
+          // Retro PS1 / Lo-Fi: virtual pixel grid + 4x4 Bayer dithering
+          vec2 grid = vec2(320.0, max(180.0, floor(320.0 * uResolution.y / max(uResolution.x, 1.0))));
+          vec2 pix = floor(vUv * grid);
+          vec2 qUv = (pix + 0.5) / grid;
+          vec3 col = texture2D(tDiffuse, qUv).rgb;
+          float d = (bayer4(pix) - 0.5) / 14.0;
+          col = floor(clamp(col + d, 0.0, 1.0) * 14.0 + 0.5) / 14.0;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    };
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const stylePass = new ShaderPass(PlayLatchStyleShader);
+    composer.addPass(stylePass);
+    composer.addPass(new OutputPass());
+
+    // Channel visualization shader materials (shows real baked AO / Roughness / Normal maps!)
+    function makeChannelMaterial(origMat, channel) {
+      if (channel === 'wire') {
+        return new THREE.MeshBasicMaterial({ color: 0x38bdf8, wireframe: true });
+      }
+      if (channel === 'albedo') {
+        return new THREE.MeshBasicMaterial({
+          map: origMat.map || null,
+          color: origMat.map ? 0xffffff : origMat.color,
+          side: THREE.DoubleSide,
+        });
+      }
+      if (channel === 'ao' || channel === 'roughness') {
+        const tex = channel === 'ao' ? origMat.aoMap : origMat.roughnessMap;
+        if (!tex) {
+          return new THREE.MeshBasicMaterial({ color: 0x808080, side: THREE.DoubleSide });
+        }
+        const ch = channel === 'ao' ? 0 : 1;
+        return new THREE.ShaderMaterial({
+          side: THREE.DoubleSide,
+          uniforms: { uMap: { value: tex }, uCh: { value: ch } },
+          vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+          fragmentShader: `
+            uniform sampler2D uMap; uniform int uCh; varying vec2 vUv;
+            void main() {
+              vec4 t = texture2D(uMap, vUv);
+              float v = (uCh == 0) ? t.r : t.g;
+              gl_FragColor = vec4(vec3(v), 1.0);
+            }
+          `,
+        });
+      }
+      if (channel === 'normal') {
+        if (origMat.normalMap) {
+          return new THREE.MeshBasicMaterial({ map: origMat.normalMap, side: THREE.DoubleSide });
+        }
+        return new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+      }
+      return origMat;
+    }
+
+    const FINISHES = {
+      teal: new THREE.MeshStandardMaterial({ color: 0x2299aa, roughness: 0.38, metalness: 0.05, side: THREE.DoubleSide }),
+      walnut: new THREE.MeshStandardMaterial({ color: 0x7c4d2b, roughness: 0.55, metalness: 0.0, side: THREE.DoubleSide }),
+      slate: new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.30, metalness: 0.25, side: THREE.DoubleSide }),
+    };
+
+    const loader = new GLTFLoader();
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    let manifest = null;
+    let activeSceneMeta = null;
+    let currentRoot = null;
+    let meshes = [];
+    let origMaterials = new Map();
+    let origTransforms = new Map();
+    let activeChannel = 'pbr';
+    let selectedMesh = null;
+    let selectedFinish = 'captured';
+    let movedAside = false;
+    let physState = null; // { mesh, vel: Vector3, angVel: Vector3, floorY, minLocalY }
+
+    let routePlaying = false;
+    let frameIdx = 0;
+    let routeAcc = 0;
+    const keysDown = new Set();
+
+    function applyCameraFrame(idx) {
+      if (!activeSceneMeta || !activeSceneMeta.frames.length) return;
+      frameIdx = ((idx % activeSceneMeta.frames.length) + activeSceneMeta.frames.length) % activeSceneMeta.frames.length;
+      const f = activeSceneMeta.frames[frameIdx];
+      camera.fov = Math.min(Math.max(f.fov || 58, 35), 82);
+      camera.updateProjectionMatrix();
+      camera.position.set(f.pos[0], f.pos[1], f.pos[2]);
+      camera.up.set(f.up[0], f.up[1], f.up[2]).normalize();
+      const target = new THREE.Vector3(f.pos[0] + f.fwd[0] * 1.8, f.pos[1] + f.fwd[1] * 1.8, f.pos[2] + f.fwd[2] * 1.8);
+      controls.target.copy(target);
+      controls.update();
+      updateCamStats();
+    }
+
+    function updateCamStats() {
+      const n = activeSceneMeta ? activeSceneMeta.frames.length : 0;
+      const mode = routePlaying ? 'Playing Route' : 'Orbit / WASD Fly';
+      document.getElementById('camStats').textContent = `Frame ${frameIdx + 1} / ${n} · ${mode}`;
+    }
+
+    function refreshMaterials() {
+      for (const m of meshes) {
+        const base = origMaterials.get(m);
+        if (m === selectedMesh && selectedFinish !== 'captured' && activeChannel === 'pbr') {
+          m.material = FINISHES[selectedFinish];
+        } else {
+          m.material = makeChannelMaterial(base, activeChannel);
+        }
+      }
+    }
+
+    function resetPart() {
+      physState = null;
+      movedAside = false;
+      document.getElementById('btnMove').textContent = 'E · Move Aside';
+      if (selectedMesh && origTransforms.has(selectedMesh)) {
+        const t = origTransforms.get(selectedMesh);
+        selectedMesh.position.copy(t.pos);
+        selectedMesh.quaternion.copy(t.quat);
+      }
+    }
+
+    function selectPart(mesh) {
+      resetPart();
+      selectedMesh = mesh;
+      selectedFinish = 'captured';
+      document.querySelectorAll('.swatch').forEach(b => b.classList.toggle('active', b.dataset.finish === 'captured'));
+      const card = document.getElementById('partCard');
+      if (!mesh) {
+        card.classList.remove('visible');
+        refreshMaterials();
+        return;
+      }
+      const ud = mesh.userData || {};
+      const partId = ud.part_id || mesh.name;
+      const tris = mesh.geometry ? Math.round((mesh.geometry.index ? mesh.geometry.index.count : mesh.geometry.attributes.position.count) / 3) : 0;
+      const editable = partId !== 'RoomShell' && !ud.visual_only;
+      document.getElementById('partInfo').innerHTML =
+        `<strong>${partId}</strong> · ${tris.toLocaleString()} tris` +
+        (ud.visual_only ? ' · <span style="color:var(--warn)">[visual-only]</span>' : (editable ? ' · solid editable part' : ' · static shell'));
+      document.getElementById('btnMove').disabled = !editable;
+      document.getElementById('btnToss').disabled = !editable;
+      document.getElementById('btnResetPart').disabled = !editable;
+      card.classList.add('visible');
+      refreshMaterials();
+    }
+
+    function toggleMoveAside() {
+      if (!selectedMesh || selectedMesh.userData.part_id === 'RoomShell' || selectedMesh.userData.visual_only) return;
+      physState = null;
+      const t = origTransforms.get(selectedMesh);
+      if (movedAside) {
+        selectedMesh.position.copy(t.pos);
+        selectedMesh.quaternion.copy(t.quat);
+        movedAside = false;
+        document.getElementById('btnMove').textContent = 'E · Move Aside';
+      } else {
+        const fwd = new THREE.Vector3();
+        camera.getWorldDirection(fwd);
+        fwd.y = 0;
+        if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+        fwd.normalize();
+        selectedMesh.position.copy(t.pos).addScaledVector(fwd, 1.2);
+        movedAside = true;
+        document.getElementById('btnMove').textContent = 'E · Restore';
+      }
+    }
+
+    function tossSelected() {
+      if (!selectedMesh || selectedMesh.userData.part_id === 'RoomShell' || selectedMesh.userData.visual_only) return;
+      movedAside = false;
+      document.getElementById('btnMove').textContent = 'E · Move Aside';
+      const fwd = new THREE.Vector3();
+      camera.getWorldDirection(fwd);
+      const vel = fwd.clone().multiplyScalar(2.6);
+      vel.y = Math.max(vel.y, 1.4);
+      selectedMesh.geometry.computeBoundingBox();
+      const bb = selectedMesh.geometry.boundingBox;
+      const floorY = activeSceneMeta ? activeSceneMeta.bounds_min[1] + 0.04 : -1.0;
+      physState = {
+        mesh: selectedMesh,
+        vel,
+        angVel: new THREE.Vector3(1.6, 2.2, -1.2),
+        floorY,
+        minLocalY: bb ? bb.min.y : 0,
+      };
+    }
+
+    async function loadScene(meta) {
+      const loading = document.getElementById('loading');
+      document.getElementById('loadingText').textContent = `Loading ${meta.label} (${(meta.web_bytes / 1e6).toFixed(1)} MB)…`;
+      loading.classList.remove('hidden');
+
+      routePlaying = false;
+      document.getElementById('btnPlay').textContent = 'Space · Play Route';
+      selectPart(null);
+      if (currentRoot) {
+        scene.remove(currentRoot);
+        currentRoot = null;
+      }
+      meshes = [];
+      origMaterials.clear();
+      origTransforms.clear();
+
+      activeSceneMeta = meta;
+      document.getElementById('sceneSubtitle').textContent = meta.subtitle;
+      document.querySelectorAll('#sceneButtons button').forEach(b => b.classList.toggle('active', b.dataset.slug === meta.slug));
+
+      const gltf = await loader.loadAsync(meta.glb);
+      currentRoot = gltf.scene;
+      scene.add(currentRoot);
+
+      let autoSelect = null;
+      currentRoot.traverse(obj => {
+        if (!obj.isMesh) return;
+        obj.material.side = THREE.DoubleSide;
+        if (obj.material.aoMap) obj.material.aoMapIntensity = 0.9;
+        meshes.push(obj);
+        origMaterials.set(obj, obj.material);
+        origTransforms.set(obj, { pos: obj.position.clone(), quat: obj.quaternion.clone() });
+        const pid = (obj.userData && obj.userData.part_id) || obj.name;
+        if (pid !== 'RoomShell' && !(obj.userData && obj.userData.visual_only) && !autoSelect) {
+          autoSelect = obj;
+        }
+      });
+
+      applyCameraFrame(meta.start_frame || 0);
+      refreshMaterials();
+      if (autoSelect) selectPart(autoSelect);
+      loading.classList.add('hidden');
+    }
+
+    // Event bindings
+    document.querySelectorAll('#styleButtons button').forEach(btn => {
+      btn.addEventListener('click', () => setStyle(Number(btn.dataset.style)));
+    });
+    document.querySelectorAll('#channelButtons button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        activeChannel = btn.dataset.channel;
+        document.querySelectorAll('#channelButtons button').forEach(b => b.classList.toggle('active', b === btn));
+        refreshMaterials();
+      });
+    });
+    document.querySelectorAll('.swatch').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedFinish = btn.dataset.finish;
+        document.querySelectorAll('.swatch').forEach(b => b.classList.toggle('active', b === btn));
+        refreshMaterials();
+      });
+    });
+
+    function setStyle(idx) {
+      stylePass.uniforms.uStyle.value = idx;
+      document.querySelectorAll('#styleButtons button').forEach(b => b.classList.toggle('active', Number(b.dataset.style) === idx));
+    }
+
+    document.getElementById('btnPlay').addEventListener('click', () => {
+      routePlaying = !routePlaying;
+      document.getElementById('btnPlay').textContent = routePlaying ? 'Space · Pause' : 'Space · Play Route';
+      updateCamStats();
+    });
+    document.getElementById('btnPrev').addEventListener('click', () => { routePlaying = false; applyCameraFrame(frameIdx - 1); });
+    document.getElementById('btnNext').addEventListener('click', () => { routePlaying = false; applyCameraFrame(frameIdx + 1); });
+    document.getElementById('btnResetCam').addEventListener('click', () => {
+      routePlaying = false;
+      applyCameraFrame(activeSceneMeta ? (activeSceneMeta.start_frame || 0) : 0);
+    });
+    document.getElementById('btnMove').addEventListener('click', toggleMoveAside);
+    document.getElementById('btnToss').addEventListener('click', tossSelected);
+    document.getElementById('btnResetPart').addEventListener('click', resetPart);
+
+    // Click to pick part (distinguish click vs orbit drag)
+    let downPos = null;
+    canvas.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
+    canvas.addEventListener('pointerup', e => {
+      if (!downPos || Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return;
+      pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(meshes, false);
+      if (hits.length) selectPart(hits[0].object);
+    });
+
+    window.addEventListener('keydown', e => {
+      if (e.target.tagName === 'INPUT') return;
+      keysDown.add(e.code);
+      if (e.code === 'Digit1') setStyle(0);
+      else if (e.code === 'Digit2') setStyle(1);
+      else if (e.code === 'Digit3') setStyle(2);
+      else if (e.code === 'Digit4') setStyle(3);
+      else if (e.code === 'Space') { e.preventDefault(); document.getElementById('btnPlay').click(); }
+      else if (e.code === 'ArrowLeft') { routePlaying = false; applyCameraFrame(frameIdx - 1); }
+      else if (e.code === 'ArrowRight') { routePlaying = false; applyCameraFrame(frameIdx + 1); }
+      else if (e.code === 'KeyE' && !keysDown.has('ShiftLeft')) toggleMoveAside();
+      else if (e.code === 'KeyT') tossSelected();
+      else if (e.code === 'KeyR') resetPart();
+    });
+    window.addEventListener('keyup', e => keysDown.delete(e.code));
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      composer.setSize(window.innerWidth, window.innerHeight);
+      stylePass.uniforms.uResolution.value.set(window.innerWidth, window.innerHeight);
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      // Route playback
+      if (routePlaying && activeSceneMeta && activeSceneMeta.frames.length > 1) {
+        routeAcc += dt;
+        if (routeAcc >= 0.14) {
+          routeAcc = 0;
+          applyCameraFrame(frameIdx + 1);
+        }
+      }
+
+      // WASD + Q/E free fly
+      const speed = 2.0 * dt;
+      const fwd = new THREE.Vector3();
+      camera.getWorldDirection(fwd);
+      const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+      const move = new THREE.Vector3();
+      if (keysDown.has('KeyW')) move.addScaledVector(fwd, speed);
+      if (keysDown.has('KeyS')) move.addScaledVector(fwd, -speed);
+      if (keysDown.has('KeyD')) move.addScaledVector(right, speed);
+      if (keysDown.has('KeyA')) move.addScaledVector(right, -speed);
+      if (keysDown.has('KeyQ')) move.y -= speed;
+      if (keysDown.has('ShiftLeft') && keysDown.has('KeyE')) move.y += speed;
+      if (move.lengthSq() > 0) {
+        routePlaying = false;
+        camera.position.add(move);
+        controls.target.add(move);
+      }
+
+      // Simple rigid-body toss & floor bounce simulation
+      if (physState) {
+        physState.vel.y -= 9.8 * dt;
+        physState.mesh.position.addScaledVector(physState.vel, dt);
+        physState.mesh.rotation.x += physState.angVel.x * dt;
+        physState.mesh.rotation.y += physState.angVel.y * dt;
+        physState.mesh.rotation.z += physState.angVel.z * dt;
+        const bottom = physState.mesh.position.y + physState.minLocalY;
+        if (bottom < physState.floorY) {
+          physState.mesh.position.y = physState.floorY - physState.minLocalY;
+          physState.vel.y = Math.abs(physState.vel.y) * 0.32;
+          physState.vel.x *= 0.72;
+          physState.vel.z *= 0.72;
+          physState.angVel.multiplyScalar(0.65);
+          if (physState.vel.length() < 0.08) physState = null;
+        }
+      }
+
+      controls.update();
+      composer.render();
+    }
+
+    async function boot() {
+      const resp = await fetch('assets/scenes.json');
+      manifest = await resp.json();
+      const holder = document.getElementById('sceneButtons');
+      for (const s of manifest.scenes) {
+        const btn = document.createElement('button');
+        btn.textContent = s.label;
+        btn.dataset.slug = s.slug;
+        btn.addEventListener('click', () => loadScene(s));
+        holder.appendChild(btn);
+      }
+      await loadScene(manifest.scenes[0]);
+      animate();
+    }
+    boot().catch(err => {
+      document.getElementById('loadingText').textContent = 'Failed to load demo: ' + err.message;
+      console.error(err);
+    });
+  </script>
+</body>
+</html>
