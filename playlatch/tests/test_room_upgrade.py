@@ -823,6 +823,55 @@ class RoomUpgradeTests(unittest.TestCase):
         self.assertIsNotNone(est)
         self.assertAlmostEqual(est, -1.18, places=2)
 
+    def test_max_part_texture_and_match_scene_lighting_preserve_normal_map(self):
+        from io import BytesIO
+        from PIL import Image
+        from playlatch.core import glb as glb_mod
+
+        # Build a tiny source GLB with a 64x64 bright neutral baseColorTexture (220,220,220)
+        # and a 64x64 flat normalTexture (128,128,255), then merge it with max_texture_size=16
+        # and a warm dimming gain [0.85, 0.78, 0.72].
+        src_doc = dict(
+            asset={"version": "2.0"}, scene=0, scenes=[dict(nodes=[0])],
+            nodes=[dict(name="Chair", mesh=0)],
+            meshes=[dict(name="Chair", primitives=[dict(attributes={}, material=0)])],
+            materials=[dict(
+                name="Mat",
+                pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),
+                normalTexture=dict(index=1),
+            )],
+            textures=[dict(source=0), dict(source=1)],
+            images=[], bufferViews=[], buffers=[{}],
+        )
+        src_bin = bytearray()
+        for rgb in ((220, 220, 220), (128, 128, 255)):
+            buf = BytesIO()
+            Image.new("RGB", (64, 64), rgb).save(buf, format="PNG")
+            bv = glb_mod.append_bytes(src_doc, src_bin, buf.getvalue())
+            src_doc["images"].append(dict(bufferView=bv, mimeType="image/png"))
+
+        dst_doc = dict(asset={"version": "2.0"}, images=[], textures=[], materials=[], bufferViews=[], buffers=[{}])
+        dst_bin = bytearray()
+        gain = np.array([0.85, 0.78, 0.72], dtype=np.float32)
+        imp = room_upgrade._copy_candidate_materials(
+            src_doc, bytes(src_bin), dst_doc, dst_bin, max_texture_size=16, base_color_gain=gain
+        )
+        mat_idx = imp(0)
+        self.assertEqual(mat_idx, 0)
+        imgs = []
+        for im in dst_doc["images"]:
+            bv = dst_doc["bufferViews"][im["bufferView"]]
+            raw = bytes(dst_bin[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]])
+            imgs.append(np.asarray(Image.open(BytesIO(raw)).convert("RGB")))
+        # Both images downscaled cleanly to 16x16!
+        self.assertEqual(imgs[0].shape[:2], (16, 16))
+        self.assertEqual(imgs[1].shape[:2], (16, 16))
+        # BaseColor was harmonized warmer/dimmer (R > G > B and darker than 220)!
+        self.assertLess(float(imgs[0][..., 0].mean()), 212.0)
+        self.assertGreater(float(imgs[0][..., 0].mean()), float(imgs[0][..., 2].mean()) + 5.0)
+        # Normal map was NOT tinted (stays exact [128, 128, 255])!
+        np.testing.assert_allclose(imgs[1].mean(axis=(0, 1)), [128.0, 128.0, 255.0], atol=1.0)
+
 
 class CapturedPbrUpgradeTests(unittest.TestCase):
     def test_textured_revision_in_godot(self):

@@ -16,6 +16,7 @@ import sys
 import time
 from typing import Protocol
 import urllib.error
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -442,8 +443,42 @@ class TripoImageTo3DProvider:
         return [_download_glb(glb_url, out_glb, timeout_s=_remaining_timeout(deadline, cap_s=self.timeout_s))]
 
 
+def _discover_multiview_cutouts(cutout_png: Path, *, max_images: int = 4) -> list[Path]:
+    """Return up to ``max_images`` multi-view cutout PNGs starting with ``cutout_png``.
+
+    Discovers sibling ``<Part>_cutouts.json`` manifests or ``<Part>_cutout_v{1..3}.png`` files
+    emitted by ``auto-select``.
+    """
+    primary = Path(cutout_png).resolve()
+    paths: list[Path] = [primary]
+    stem = primary.stem
+    base_name = stem[:-len("_cutout")] if stem.endswith("_cutout") else stem
+    manifest = primary.parent / f"{base_name}_cutouts.json"
+    if manifest.is_file():
+        try:
+            meta = json.loads(manifest.read_text())
+            for item in meta.get("cutouts", []):
+                rel = item.get("path") if isinstance(item, dict) else None
+                if rel:
+                    cand = (primary.parent / rel).resolve()
+                    if cand.is_file() and cand not in paths:
+                        paths.append(cand)
+        except (OSError, ValueError, TypeError):
+            pass
+    for sib in sorted(primary.parent.glob(f"{stem}_v*.png")):
+        cand = sib.resolve()
+        if cand.is_file() and cand not in paths:
+            paths.append(cand)
+    return paths[:max_images]
+
+
 class MeshyImageTo3DProvider:
-    """Async REST client for Meshy OpenAPI v1 Image-to-3D (`https://api.meshy.ai/openapi/v1/image-to-3d`)."""
+    """Async REST client for Meshy OpenAPI v1 Image-to-3D & Multi-Image-to-3D.
+
+    Automatically uses ``POST /multi-image-to-3d`` when 2-4 sibling multi-view cutouts exist
+    beside ``cutout_png`` (falling back to single-image ``/image-to-3d`` when only 1 view is
+    available or if the remote endpoint declines multi-image).
+    """
 
     name = "meshy_img23d"
     default_env_var = "MESHY_API_KEY"
@@ -455,8 +490,10 @@ class MeshyImageTo3DProvider:
         ai_model: str = "meshy-6-lite",
         api_base: str = "https://api.meshy.ai/openapi/v1",
         should_remesh: bool = True,
+        target_polycount: int | None = 6000,
         should_texture: bool = True,
         enable_pbr: bool = True,
+        use_multi_image: bool = True,
         poll_interval_s: float = 2.0,
         timeout_s: float = 360.0,
         extra_params: dict | None = None,
@@ -466,8 +503,10 @@ class MeshyImageTo3DProvider:
         self.ai_model = ai_model
         self.api_base = api_base.rstrip("/")
         self.should_remesh = should_remesh
+        self.target_polycount = target_polycount
         self.should_texture = should_texture
         self.enable_pbr = enable_pbr
+        self.use_multi_image = use_multi_image
         self.poll_interval_s = poll_interval_s
         self.timeout_s = timeout_s
         self.extra_params = dict(extra_params or {})
@@ -483,22 +522,41 @@ class MeshyImageTo3DProvider:
             raise ValueError(f"MeshyImageTo3DProvider requires an existing cutout_png for {part_name!r}")
 
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        payload = dict(
-            image_url=_png_data_uri(Path(cutout_png)),
+        cutout_paths = _discover_multiview_cutouts(Path(cutout_png), max_images=4) if self.use_multi_image else [Path(cutout_png)]
+        multi = len(cutout_paths) >= 2
+        common = dict(
             ai_model=self.ai_model,
             should_remesh=self.should_remesh,
             should_texture=self.should_texture,
             enable_pbr=self.enable_pbr,
             **self.extra_params,
         )
+        if self.target_polycount is not None and "target_polycount" not in common:
+            common["target_polycount"] = int(self.target_polycount)
+
         deadline = time.monotonic() + self.timeout_s
-        submit_url = f"{self.api_base}/image-to-3d"
-        created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=_remaining_timeout(deadline))
+        endpoint = "multi-image-to-3d" if multi else "image-to-3d"
+        if multi:
+            payload = dict(image_urls=[_png_data_uri(p) for p in cutout_paths], **common)
+        else:
+            payload = dict(image_url=_png_data_uri(cutout_paths[0]), **common)
+
+        submit_url = f"{self.api_base}/{endpoint}"
+        try:
+            created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=_remaining_timeout(deadline))
+        except urllib.error.HTTPError as exc:
+            if multi and exc.code in (400, 404, 422):
+                endpoint = "image-to-3d"
+                submit_url = f"{self.api_base}/{endpoint}"
+                payload = dict(image_url=_png_data_uri(cutout_paths[0]), **common)
+                created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=_remaining_timeout(deadline))
+            else:
+                raise
         task_id = created.get("result") or created.get("id")
         if not task_id:
             raise RuntimeError(f"Meshy task submission did not return task ID: {created}")
 
-        poll_url = f"{self.api_base}/image-to-3d/{task_id}"
+        poll_url = f"{self.api_base}/{endpoint}/{task_id}"
         while True:
             data = _json_request(poll_url, headers=headers, timeout_s=_remaining_timeout(deadline))
             status = str(data.get("status", "")).upper()
@@ -532,6 +590,7 @@ def build_cloud_provider(
     api_key: str | None = None,
     api_key_env: str | None = None,
     model: str | None = None,
+    target_polycount: int | None = None,
     **kwargs,
 ) -> CandidateProvider:
     """Instantiate a native cloud Image-to-3D provider ('fal', 'tripo', or 'meshy')."""
@@ -547,6 +606,11 @@ def build_cloud_provider(
             kwargs["model"] = model
         elif key == "meshy":
             kwargs["ai_model"] = model
+    if target_polycount is not None:
+        if key == "meshy":
+            kwargs["target_polycount"] = int(target_polycount)
+        elif key == "tripo":
+            kwargs.setdefault("extra_params", {})["face_limit"] = int(target_polycount)
     return cls(api_key=resolved_key, **kwargs)
 
 

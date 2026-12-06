@@ -1049,8 +1049,95 @@ def _append_primitive(doc, binary, pos, norm, col, idx, material_idx):
     return prim
 
 
-def _copy_candidate_materials(src, src_bin, dst, dst_bin):
+def _base_color_image_indices(src):
+    """Return source image indices referenced exclusively as baseColorTexture."""
+    base_imgs, other_imgs = set(), set()
+    textures = src.get("textures", [])
+
+    def _tex_img(tex_idx):
+        if tex_idx is None or not (0 <= tex_idx < len(textures)):
+            return None
+        tex = textures[tex_idx]
+        if "source" in tex:
+            return tex["source"]
+        for ext in tex.get("extensions", {}).values():
+            if isinstance(ext, dict) and "source" in ext:
+                return ext["source"]
+        return None
+
+    for mat in src.get("materials", []):
+        pbr = mat.get("pbrMetallicRoughness", {})
+        bc = pbr.get("baseColorTexture")
+        if isinstance(bc, dict) and "index" in bc:
+            img = _tex_img(bc["index"])
+            if img is not None:
+                base_imgs.add(img)
+        for tex_key in ("metallicRoughnessTexture",):
+            ti = pbr.get(tex_key)
+            if isinstance(ti, dict) and "index" in ti:
+                img = _tex_img(ti["index"])
+                if img is not None:
+                    other_imgs.add(img)
+        for tex_key in ("normalTexture", "occlusionTexture", "emissiveTexture"):
+            ti = mat.get(tex_key)
+            if isinstance(ti, dict) and "index" in ti:
+                img = _tex_img(ti["index"])
+                if img is not None:
+                    other_imgs.add(img)
+    return base_imgs - other_imgs
+
+
+def _compute_scene_lighting_gain(src, src_bin, candidate, v1_nodes, target_idx, obs_views):
+    """Estimate a gentle linear-RGB ambient gain harmonizing an external PBR albedo to the real room."""
+    bc_imgs = _base_color_image_indices(src)
+    if not bc_imgs or not obs_views:
+        return None
+    from io import BytesIO
+
+    src_samples = []
+    for img_idx in sorted(bc_imgs):
+        im_meta = src.get("images", [])[img_idx]
+        if "bufferView" not in im_meta:
+            continue
+        bv = src["bufferViews"][im_meta["bufferView"]]
+        start = bv.get("byteOffset", 0)
+        raw = bytes(src_bin[start:start + bv["byteLength"]])
+        rgb = np.asarray(Image.open(BytesIO(raw)).convert("RGB"))
+        step = max(1, min(rgb.shape[0], rgb.shape[1]) // 64)
+        sub = rgb[::step, ::step].reshape(-1, 3)
+        lin = srgb_to_linear(sub)
+        lum = 0.2126 * lin[:, 0] + 0.7152 * lin[:, 1] + 0.0722 * lin[:, 2]
+        valid = lum > 0.02
+        if valid.any():
+            src_samples.append(lin[valid])
+    if not src_samples:
+        return None
+    src_lin = np.median(np.vstack(src_samples), axis=0)
+
+    test_nodes = list(v1_nodes)
+    orig = v1_nodes[target_idx]
+    test_nodes[target_idx] = replace(orig, triangles=candidate.triangles)
+    real_samples = []
+    for _, obs in obs_views[:4]:
+        depth, face, owners = project_scene(test_nodes, obs.k, obs.world_to_cam, obs.depth_m.shape)
+        hit = face >= 0
+        is_part = np.zeros(face.shape, bool)
+        is_part[hit] = owners[face[hit]] == target_idx
+        z = obs.depth_m
+        agree = is_part & (z > 0) & (np.abs(z - depth) <= 0.10)
+        if int(agree.sum()) >= 32:
+            real_samples.append(srgb_to_linear(obs.rgb[agree]))
+    if not real_samples:
+        return None
+    real_lin = np.median(np.vstack(real_samples), axis=0)
+    raw_gain = np.clip(real_lin / np.maximum(src_lin, 0.03), 0.72, 1.38)
+    return (1.0 + 0.65 * (raw_gain - 1.0)).astype(np.float32)
+
+
+def _copy_candidate_materials(src, src_bin, dst, dst_bin, *, max_texture_size=None, base_color_gain=None):
     """Return a material importer with one resource map per source GLB."""
+    bc_imgs = _base_color_image_indices(src) if base_color_gain is not None else set()
+
     def declare_extensions(obj):
         for name in obj.get("extensions", {}):
             for key in ("extensionsUsed", "extensionsRequired"):
@@ -1064,7 +1151,39 @@ def _copy_candidate_materials(src, src_bin, dst, dst_bin):
         if kind == "images" and "bufferView" in obj:
             view = src["bufferViews"][obj["bufferView"]]
             start = view.get("byteOffset", 0)
-            obj["bufferView"] = append_bytes(dst, dst_bin, src_bin[start:start + view["byteLength"]])
+            raw_bytes = bytes(src_bin[start:start + view["byteLength"]])
+            need_tint = base_color_gain is not None and index in bc_imgs
+            need_resize = max_texture_size is not None and max_texture_size > 0
+            if need_tint or need_resize:
+                from io import BytesIO
+                pil = Image.open(BytesIO(raw_bytes))
+                changed = False
+                if need_resize and max(pil.size) > max_texture_size:
+                    scale = max_texture_size / float(max(pil.size))
+                    nw = max(1, int(round(pil.size[0] * scale)))
+                    nh = max(1, int(round(pil.size[1] * scale)))
+                    pil = pil.resize((nw, nh), Image.Resampling.LANCZOS)
+                    changed = True
+                if need_tint:
+                    has_alpha = pil.mode in ("RGBA", "LA")
+                    rgba = np.asarray(pil.convert("RGBA" if has_alpha else "RGB"))
+                    lin = srgb_to_linear(rgba[..., :3]).astype(np.float32)
+                    lin = np.clip(lin * base_color_gain[None, None, :], 0.0, 1.0)
+                    srgb = np.where(lin <= 0.0031308, 12.92 * lin,
+                                    1.055 * np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.4) - 0.055)
+                    out_rgb = np.rint(np.clip(srgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+                    if has_alpha:
+                        out_arr = np.dstack((out_rgb, rgba[..., 3]))
+                        pil = Image.fromarray(out_arr, mode="RGBA")
+                    else:
+                        pil = Image.fromarray(out_rgb, mode="RGB")
+                    changed = True
+                if changed:
+                    buf = BytesIO()
+                    pil.save(buf, format="PNG")
+                    raw_bytes = buf.getvalue()
+                    obj["mimeType"] = "image/png"
+            obj["bufferView"] = append_bytes(dst, dst_bin, raw_bytes)
         elif kind == "textures":
             for source in (obj, *obj.get("extensions", {}).values()):
                 if "source" in source:
@@ -1096,11 +1215,17 @@ def _unit_vectors(values, fallback=(0., 1., 0.)):
     return unit
 
 
-def _merge_candidate(doc, binary, candidate, pivot, orig_mat):
+def _merge_candidate(doc, binary, candidate, pivot, orig_mat, *, max_texture_size=None,
+                     match_scene_lighting=False, v1_nodes=None, target_idx=None, obs_views=None):
     src, src_bin = load_glb(Path(candidate.metadata["source_glb"]))
     alignment = np.array(candidate.metadata["alignment"]["M_gltf"])
     alignment[:3, 3] -= pivot
-    import_material = _copy_candidate_materials(src, src_bin, doc, binary)
+    gain = None
+    if match_scene_lighting and v1_nodes is not None and target_idx is not None and obs_views:
+        gain = _compute_scene_lighting_gain(src, src_bin, candidate, v1_nodes, target_idx, obs_views)
+    import_material = _copy_candidate_materials(
+        src, src_bin, doc, binary, max_texture_size=max_texture_size, base_color_gain=gain
+    )
     primitives = []
     for world, source, positions, faces in _candidate_primitives(src, src_bin):
         transform = alignment @ world
@@ -1492,6 +1617,8 @@ def upgrade_room(
     part_names=None,
     heal_floor=False,
     heal_shadows=False,
+    max_part_texture=None,
+    match_scene_lighting=False,
     extra_candidates=None,
     capture_to_gltf=None,
     overlay=None,
@@ -1594,7 +1721,12 @@ def upgrade_room(
             if source_glb and Path(source_glb).is_file():
                 aligned = winner_cand.triangles @ transform[:3, :3].T + transform[:3, 3]
                 pivot_gltf = _bottom_center(aligned)
-                primitives = _merge_candidate(out_doc, out_binary, winner_cand, pivot_gltf, orig_mat)
+                primitives = _merge_candidate(
+                    out_doc, out_binary, winner_cand, pivot_gltf, orig_mat,
+                    max_texture_size=max_part_texture,
+                    match_scene_lighting=match_scene_lighting,
+                    v1_nodes=v1_nodes, target_idx=target_idx, obs_views=obs_views,
+                )
             else:
                 mat_idx = _vertex_color_material(out_doc, orig_mat)
                 pos, norm, col, idx, pivot_gltf = _triangles_to_gltf_buffers(

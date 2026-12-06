@@ -223,6 +223,29 @@ def revise_room(args):
     return 0 if result["published"] else 1
 
 
+def _load_dotenv(path: Path | None = None):
+    """Load local KEY=VALUE pairs from .env without overriding existing process environment variables."""
+    env_path = Path(".env") if path is None else Path(path)
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                os.environ.setdefault(key, val)
+    except OSError:
+        pass
+
+
 def upgrade_room_cmd(args):
     extra = {}
     for spec in args.candidate or ():
@@ -251,6 +274,10 @@ def upgrade_room_cmd(args):
     )
     if args.heal_shadows:
         kwargs["heal_shadows"] = True
+    if args.max_part_texture is not None:
+        kwargs["max_part_texture"] = args.max_part_texture
+    if args.match_scene_lighting:
+        kwargs["match_scene_lighting"] = True
     if args.diagnose is not None:
         kwargs["diagnose_dir"] = args.diagnose
     result = args.adapter.upgrade_room(args.v1_glb, args.selection, args.raw_dir, args.output_glb, **kwargs)
@@ -301,12 +328,19 @@ def assetize_room_cmd(args):
     if args.cloud_provider:
         providers.append(build_cloud_provider(
             args.cloud_provider, api_key_env=args.api_key_env, model=args.cloud_model,
+            target_polycount=args.target_polycount,
         ))
     selection = json.loads(args.selection.read_text())
     if hasattr(args.adapter, "normalize_legacy_selection"):
         selection = args.adapter.normalize_legacy_selection(selection)
     stack, source = _open_capture_source(args.adapter, args.raw_dir, filter_confidence=False)
-    extra_kwargs = dict(heal_shadows=True) if args.heal_shadows else {}
+    extra_kwargs = {}
+    if args.heal_shadows:
+        extra_kwargs["heal_shadows"] = True
+    if args.max_part_texture is not None:
+        extra_kwargs["max_part_texture"] = args.max_part_texture
+    if args.match_scene_lighting:
+        extra_kwargs["match_scene_lighting"] = True
     with stack:
         result = assetize_room(
             args.room_dir, selection, source, v1_glb=args.v1_glb, output_glb=args.output_glb,
@@ -498,6 +532,10 @@ def main(argv=None):
                          help="Add walkable floor patches beneath floor-standing upgraded parts")
     upgrade.add_argument("--heal-shadows", action="store_true",
                          help="Lift baked dark contact shadows under upgraded floor-standing footprints in RoomShell's atlas")
+    upgrade.add_argument("--max-part-texture", type=int, metavar="PIXELS",
+                         help="Downscale oversized external PBR part textures to at most this square dimension (e.g. 1024)")
+    upgrade.add_argument("--match-scene-lighting", action="store_true",
+                         help="Harmonize external PBR baseColor exposure/white-balance to match calibrated room captures")
     upgrade.add_argument("--overlay", type=Path, metavar="PATH",
                          help="Save a multi-view depth/free-space verification overlay PNG")
     upgrade.add_argument("--diagnose", type=Path, metavar="DIR",
@@ -519,6 +557,8 @@ def main(argv=None):
                           help="Native async cloud Image-to-3D backend (reads FAL_KEY / TRIPO_API_KEY / MESHY_API_KEY)")
     assetize.add_argument("--cloud-model", metavar="MODEL",
                           help="Optional model override for --cloud-provider (e.g. fal-ai/hunyuan3d/v2, v3.1-20260211, meshy-6-lite)")
+    assetize.add_argument("--target-polycount", type=int, metavar="FACES",
+                          help="Target polygon count for cloud Image-to-3D remeshing (default: 6000 for Meshy)")
     assetize.add_argument("--api-key-env", metavar="VAR", help="Override environment variable holding the API key")
     assetize.add_argument("--cutout-dir", type=Path)
     assetize.add_argument("--work-dir", type=Path, help="Directory for metric briefs, round GLBs and diagnostics")
@@ -527,6 +567,10 @@ def main(argv=None):
     assetize.add_argument("--no-heal-floor", action="store_true")
     assetize.add_argument("--heal-shadows", action="store_true",
                           help="Lift baked dark contact shadows under upgraded floor-standing footprints in RoomShell's atlas")
+    assetize.add_argument("--max-part-texture", type=int, default=None, metavar="PIXELS",
+                          help="Downscale oversized external PBR part textures to at most this dimension (e.g. 1024)")
+    assetize.add_argument("--match-scene-lighting", action="store_true",
+                          help="Harmonize external PBR baseColor exposure/white-balance to match calibrated room captures")
     assetize.add_argument("--rebake-uv", choices=("auto", "always", "never"), default="auto")
     assetize.add_argument("--rebake-size", type=int, default=1024)
     assetize.add_argument("--publish", action="store_true", help="Publish through the installed room's revision gate")
@@ -577,6 +621,7 @@ def main(argv=None):
                              help="Raw capture format (default: detect from input)")
 
     args = parser.parse_args(argv)
+    _load_dotenv()
     if args.command == "export-room" and args.texture_size < 64:
         room.error("--texture-size must be at least 64")
     if args.command == "assetize-room":

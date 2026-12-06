@@ -365,11 +365,14 @@ def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_
 
 
 def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None, heal_floor=False,
-                 heal_shadows=False, extra_candidates=None, overlay=None, diagnose_dir=None):
+                 heal_shadows=False, max_part_texture=None, match_scene_lighting=False,
+                 extra_candidates=None, overlay=None, diagnose_dir=None):
     with TUMSource(raw_dir) as source:
         return room_upgrade.upgrade_room(v1_glb, selection_path, source, output_glb,
                                          part_names=part_names, heal_floor=heal_floor,
                                          heal_shadows=heal_shadows,
+                                         max_part_texture=max_part_texture,
+                                         match_scene_lighting=match_scene_lighting,
                                          extra_candidates=extra_candidates, overlay=overlay,
                                          diagnose_dir=diagnose_dir)
 

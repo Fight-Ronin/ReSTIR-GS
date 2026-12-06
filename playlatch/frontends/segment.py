@@ -457,6 +457,7 @@ class AutoSelectResult:
     cutout_path: Path | None
     preview_path: Path | None
     stats: dict
+    cutout_paths: tuple[Path, ...] = ()
 
 
 def auto_select_from_arrays(
@@ -515,10 +516,11 @@ def auto_select_from_arrays(
     seed_pts_3d = seed_pts_3d[keep_3d]
     center_3d = seed_pts_3d.mean(axis=0)
 
-    # Sample angularly diverse observing fit frames around center_3d.
+    # Sample angularly diverse observing fit frames around center_3d (oversample before fit_set
+    # filtering so held-out review frames don't starve multi-view voting or multi-view cutouts).
     fit_set = set(fit_stamps.tolist())
-    obs_pairs = [(t, vw) for t, vw in _sample_observing_views(source, fit_stamp, center_3d, max_views=max_views)
-                 if t in fit_set]
+    raw_pairs = _sample_observing_views(source, fit_stamp, center_3d, max_views=max(max_views * 2, 12))
+    obs_pairs = [(t, vw) for t, vw in raw_pairs if t in fit_set][:max_views]
     if not any(abs(t - fit_stamp) < 1e-6 for t, _ in obs_pairs):
         obs_pairs.insert(0, (fit_stamp, seed_view))
     seed_idx = next(i for i, (t, _) in enumerate(obs_pairs) if abs(t - fit_stamp) < 1e-6)
@@ -581,22 +583,84 @@ def auto_select_from_arrays(
     else:
         selection = dict(capture=cap_id, parts=[part_entry], patches=[])
 
-    # Choose the observing view with the largest unoccluded mask area for the RGBA Image-to-3D cutout.
-    best_i = max(range(len(obs_views)), key=lambda i: int(view_masks[i].sum()))
-    best_stamp = obs_pairs[best_i][0]
-    best_hd_view = getattr(source, "texture_observation", source.observation)(best_stamp)
-    best_mask = view_masks[best_i]
-    if best_hd_view.size != obs_views[best_i].size:
-        best_mask = cv2.resize(best_mask.astype(np.uint8), best_hd_view.size,
-                               interpolation=cv2.INTER_NEAREST).astype(bool)
-    cutout_img = _extract_rgba_cutout(best_hd_view, best_mask)
+    # Choose the best unoccluded primary view plus up to 3 angularly-diverse sibling views for
+    # multi-image-to-3D cloud generation (e.g. Meshy multi-image-to-3d).
+    mask_areas = [int(m.sum()) for m in view_masks]
+    best_i = max(range(len(obs_views)), key=lambda i: mask_areas[i])
+    best_area = max(mask_areas[best_i], 1)
+
+    def _view_dir(vw: ViewObservation) -> np.ndarray:
+        rot = vw.world_to_cam[:3, :3]
+        eye = -rot.T @ vw.world_to_cam[:3, 3]
+        vec = eye - center_3d
+        n = float(np.linalg.norm(vec))
+        return vec / n if n > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+    view_dirs = [_view_dir(vw) for vw in obs_views]
+    min_sep_cos = float(np.cos(np.deg2rad(12.0)))
+    selected_cutout_ids = [best_i]
+    eligible = [
+        i for i in range(len(obs_views))
+        if i != best_i and mask_areas[i] >= max(400, int(0.30 * best_area))
+    ]
+    while len(selected_cutout_ids) < 4 and eligible:
+        # Greedy farthest-viewpoint selection maximizing minimum viewing angle separation.
+        best_next = None
+        best_min_angle = -1.0
+        for cand_i in eligible:
+            max_cos = max(float(np.clip(view_dirs[cand_i] @ view_dirs[s], -1.0, 1.0)) for s in selected_cutout_ids)
+            if max_cos > min_sep_cos:
+                continue
+            min_ang = float(np.arccos(max_cos))
+            if min_ang > best_min_angle:
+                best_min_angle = min_ang
+                best_next = cand_i
+        if best_next is None:
+            break
+        selected_cutout_ids.append(best_next)
+        eligible.remove(best_next)
+
+    def _render_cutout(idx_v: int) -> tuple[float, Image.Image]:
+        st = obs_pairs[idx_v][0]
+        hd_vw = getattr(source, "texture_observation", source.observation)(st)
+        msk = view_masks[idx_v]
+        if hd_vw.size != obs_views[idx_v].size:
+            msk = cv2.resize(msk.astype(np.uint8), hd_vw.size,
+                             interpolation=cv2.INTER_NEAREST).astype(bool)
+        return st, _extract_rgba_cutout(hd_vw, msk)
+
+    best_stamp, cutout_img = _render_cutout(best_i)
 
     cutout_path = preview_path = None
+    saved_cutout_paths: list[Path] = []
     if output_dir is not None:
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         cutout_path = out_root / f"{name}_cutout.png"
         cutout_img.save(cutout_path)
+        saved_cutout_paths.append(cutout_path)
+        manifest_entries = [dict(
+            path=cutout_path.name,
+            stamp=float(best_stamp),
+            mask_px=int(mask_areas[best_i]),
+            view_dir=[round(float(x), 4) for x in view_dirs[best_i]],
+        )]
+        for k_idx, v_i in enumerate(selected_cutout_ids[1:], start=1):
+            st_k, img_k = _render_cutout(v_i)
+            p_k = out_root / f"{name}_cutout_v{k_idx}.png"
+            img_k.save(p_k)
+            saved_cutout_paths.append(p_k)
+            manifest_entries.append(dict(
+                path=p_k.name,
+                stamp=float(st_k),
+                mask_px=int(mask_areas[v_i]),
+                view_dir=[round(float(x), 4) for x in view_dirs[v_i]],
+            ))
+        if len(manifest_entries) >= 2:
+            import json
+            (out_root / f"{name}_cutouts.json").write_text(
+                json.dumps(dict(part=name, cutouts=manifest_entries), indent=2) + "\n"
+            )
         preview_path = out_root / f"{name}_segment_preview.png"
         _save_segment_preview(seed_view, seed_mask, voted_seed_mask, outline, cutout_img, point_xy, preview_path)
 
@@ -611,9 +675,11 @@ def auto_select_from_arrays(
         outline_vertices=len(outline),
         best_cutout_stamp=best_stamp,
         best_cutout_size=list(cutout_img.size),
+        multiview_cutouts=len(selected_cutout_ids),
     )
     return AutoSelectResult(selection=selection, part=part_entry, voted_faces=voted_idx,
-                            cutout_path=cutout_path, preview_path=preview_path, stats=stats)
+                            cutout_path=cutout_path, preview_path=preview_path, stats=stats,
+                            cutout_paths=tuple(saved_cutout_paths))
 
 
 def auto_select_part(

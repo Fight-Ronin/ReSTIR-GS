@@ -67,9 +67,10 @@ def _feedback(path, r, name, brief, candidate, target):
 
 def assetize_room(
     room_dir, selection, source, *, v1_glb=None, output_glb=None, part_names=None, providers=(),
-    max_rounds=3, target_fs_max=0.10, heal_floor=True, heal_shadows=False, rebake_uv="auto",
-    rebake_size=1024, rebake_max_views=64, cutout_dir=None, work_dir=None, publish=False,
-    allow_blocked=False, template=None, room_prefix=None, source_revise=None,
+    max_rounds=3, target_fs_max=0.10, heal_floor=True, heal_shadows=False, max_part_texture=None,
+    match_scene_lighting=False, rebake_uv="auto", rebake_size=1024, rebake_max_views=64,
+    cutout_dir=None, work_dir=None, publish=False, allow_blocked=False, template=None,
+    room_prefix=None, source_revise=None,
 ) -> dict:
     """Return the final GLB, verifier scores and per-round paths for each selected part."""
     started = perf_counter()
@@ -125,6 +126,10 @@ def assetize_room(
                               extra_candidates=candidates or None, diagnose_dir=step / "diagnose")
         if heal_shadows:
             upgrade_kwargs["heal_shadows"] = True
+        if max_part_texture is not None:
+            upgrade_kwargs["max_part_texture"] = max_part_texture
+        if match_scene_lighting:
+            upgrade_kwargs["match_scene_lighting"] = True
         result = room_upgrade.upgrade_room(v1, selection, source, step / "v2.glb", **upgrade_kwargs)
         next_feedback = {}
         for part in result["parts"]:
@@ -163,6 +168,10 @@ def assetize_room(
         final_kwargs = dict(part_names=list(briefs), heal_floor=heal_floor, extra_candidates=winners or None)
         if heal_shadows:
             final_kwargs["heal_shadows"] = True
+        if max_part_texture is not None:
+            final_kwargs["max_part_texture"] = max_part_texture
+        if match_scene_lighting:
+            final_kwargs["match_scene_lighting"] = True
         final = room_upgrade.upgrade_room(v1, selection, source, assembled, **final_kwargs)
     upgraded = final["upgraded_parts"]
     rebaked = []

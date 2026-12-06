@@ -507,6 +507,57 @@ class Phase2FrontendTests(unittest.TestCase):
         self.assertEqual(kwargs["providers"][0].model_id, "fal-ai/hunyuan3d/v2")
         self.assertEqual(kwargs["providers"][0].api_key, "test-fal-key")
 
+    def test_meshy_multi_image_and_polycount_and_multiview_cutout_export(self):
+        from playlatch.frontends.candidate_providers import build_cloud_provider
+
+        frozen, source, _, _, _, _ = _synthetic_capture(self.work)
+        out_dir = self.work / "mv_seg"
+        res = auto_select_part(
+            frozen, source, "RedCube", 0.0, point_xy=(64, 52),
+            backend="depth_region", output_dir=out_dir,
+        )
+        self.assertGreaterEqual(res.stats["multiview_cutouts"], 2)
+        self.assertTrue((out_dir / "RedCube_cutouts.json").is_file())
+        self.assertGreaterEqual(len(res.cutout_paths), 2)
+
+        # Meshy provider must automatically pick /multi-image-to-3d with image_urls + target_polycount=6000!
+        brief = self.work / "brief.json"
+        brief.write_text('{"name": "RedCube"}')
+        fake_glb = b"glTF" + b"\x02\x00\x00\x00" + b"\x00" * 32
+        seen = []
+
+        class _Resp:
+            def __init__(self, body: bytes):
+                self._body = body
+            def read(self):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_meshy_multi(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            seen.append((req.full_url, body))
+            if req.full_url.endswith("/multi-image-to-3d"):
+                return _Resp(json.dumps({"result": "mv-123"}).encode())
+            if req.full_url.endswith("/multi-image-to-3d/mv-123"):
+                return _Resp(json.dumps({
+                    "id": "mv-123", "status": "SUCCEEDED",
+                    "output": {"model_urls": {"glb": "https://assets.meshy.ai/mv.glb"}},
+                }).encode())
+            if req.full_url == "https://assets.meshy.ai/mv.glb":
+                return _Resp(fake_glb)
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_meshy_multi):
+            prov = build_cloud_provider("meshy", api_key="k", target_polycount=6000, sleep_fn=lambda _: None)
+            out = prov.generate("RedCube", brief, cutout_png=res.cutout_path, output_dir=self.work / "mv_out")
+        self.assertEqual(out[0].read_bytes(), fake_glb)
+        self.assertTrue(seen[0][0].endswith("/multi-image-to-3d"))
+        self.assertEqual(seen[0][1]["target_polycount"], 6000)
+        self.assertGreaterEqual(len(seen[0][1]["image_urls"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
