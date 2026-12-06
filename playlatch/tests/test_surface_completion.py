@@ -308,6 +308,28 @@ class CompletionTests(unittest.TestCase):
         # Voxels strictly outside the outer walls (e.g. i=0 or i=28) remain untouched.
         self.assertFalse(filled[0].any() or filled[-1].any())
 
+    def test_oblique_45_deg_plane_completion_has_zero_pinholes(self):
+        from playlatch.core.surface_completion import complete_dominant_planes
+
+        # Oblique 45-degree plane: (-i + j) / sqrt(2) = 0, with a wide unobserved gap across j in [9, 15].
+        shape = (26, 26, 18)
+        ii, jj, kk = np.indices(shape)
+        signed = (jj - ii) / np.sqrt(2.0)
+        truth = np.clip(signed / 3.0, -1.0, 1.0).astype(np.float32)
+        on_slab = (np.abs(signed) <= 3.0) & (ii >= 3) & (ii <= 22) & (jj >= 3) & (jj <= 22) & (kk >= 3) & (kk <= 14)
+        known = on_slab & ~((ii >= 9) & (ii <= 15) & (jj >= 9) & (jj <= 15))
+        free = (signed > 4.0) & (ii >= 3) & (ii <= 22) & (jj >= 3) & (jj <= 22) & (kk >= 3) & (kk <= 14)
+        field = np.ones(shape, np.float32)
+        field[known] = truth[known]
+
+        out, supported, filled = complete_dominant_planes(field, known, free, min_plane_voxels=80, slab_voxels=2.5)
+        self.assertTrue((out[free] > 0).all())
+        # Every single integer voxel inside the unobserved 45-degree slab center (|signed| <= 2.0) must be supported (0 pinholes).
+        gap_core = (np.abs(signed) <= 2.0) & (ii >= 10) & (ii <= 14) & (jj >= 10) & (jj <= 14) & (kk >= 5) & (kk <= 12)
+        self.assertGreater(int(gap_core.sum()), 50)
+        self.assertTrue(supported[gap_core].all(), "Oblique plane slab must have zero rounding pinholes")
+        np.testing.assert_allclose(out[gap_core], truth[gap_core], atol=0.15)
+
 
 class RealRoomTests(unittest.TestCase):
     def test_frozen_slices(self):

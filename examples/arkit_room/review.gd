@@ -87,13 +87,17 @@ func start_walk() -> void:
 
 
 func restore_part() -> void:
-    if moved_part:
+    if is_instance_valid(moved_part):
         moved_part.transform = saved_transform
         if moved_part.has_meta("playlatch_dynamic_body"):
-            var body: RigidBody3D = moved_part.get_meta("playlatch_dynamic_body")
-            body.transform = saved_transform
-            body.freeze = false
-        moved_part = null
+            var body = moved_part.get_meta("playlatch_dynamic_body")
+            if is_instance_valid(body):
+                body.transform = Transform3D(saved_transform.basis.orthonormalized(), saved_transform.origin)
+                body.linear_velocity = Vector3.ZERO
+                body.angular_velocity = Vector3.ZERO
+                body.freeze = false
+                body.sleeping = false
+    moved_part = null
 
 
 func stop_walk() -> void:
@@ -123,7 +127,7 @@ func _collision_controller(part: MeshInstance3D) -> Node:
 func _is_editable_part(part: MeshInstance3D) -> bool:
     return (is_instance_valid(part) and not part.get_meta("playlatch_visual_only", false)
         and not part.get_meta("playlatch_pending", false) and not part.get_meta("playlatch_blocked", false)
-        and str(part.get_meta("part_id", part.name)) != "RoomShell")
+        and str(part.get_meta("part_id", part.name)) not in ["SceneShell", "RoomShell"])
 
 
 func _ensure_dynamic(part: MeshInstance3D) -> RigidBody3D:
@@ -142,8 +146,15 @@ func _ensure_dynamic(part: MeshInstance3D) -> RigidBody3D:
     return body
 
 
+func _restore_held_layer(body: RigidBody3D) -> void:
+    if is_instance_valid(body) and body.has_meta("playlatch_saved_layer"):
+        body.collision_layer = int(body.get_meta("playlatch_saved_layer"))
+        body.remove_meta("playlatch_saved_layer")
+
+
 func grab_or_drop_aimed() -> bool:
     if held_part and is_instance_valid(held_body):
+        _restore_held_layer(held_body)
         held_body.freeze = false
         held_body.sleeping = false
         held_part = null
@@ -159,6 +170,9 @@ func grab_or_drop_aimed() -> bool:
     held_body = body
     var radius: float = part.get_meta("playlatch_radius", 0.3)
     held_distance = clampf(radius + 0.75, 1.1, 2.4)
+    # Move held body off Walker's collision mask (layer 1) while carried so the player doesn't collide with it.
+    body.set_meta("playlatch_saved_layer", body.collision_layer)
+    body.collision_layer = 2
     body.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
     body.freeze = true
     body.linear_velocity = Vector3.ZERO
@@ -172,6 +186,7 @@ func toss_aimed() -> bool:
     var body := held_body
     var lift := 0.2
     if held_part and is_instance_valid(body):
+        _restore_held_layer(body)
         held_part = null
         held_body = null
     else:
@@ -189,6 +204,8 @@ func toss_aimed() -> bool:
 
 
 func restore_dynamic_parts() -> void:
+    if is_instance_valid(held_body):
+        _restore_held_layer(held_body)
     held_part = null
     held_body = null
     for part in promoted_parts:
@@ -196,13 +213,18 @@ func restore_dynamic_parts() -> void:
             continue
         var entry: Dictionary = promoted_parts[part]
         if entry.was_static:
-            _collision_controller(part).restore_static(part, entry.transform)
-        else:
-            var body: RigidBody3D = part.get_meta("playlatch_dynamic_body")
-            body.transform = entry.transform
-            body.linear_velocity = Vector3.ZERO
-            body.angular_velocity = Vector3.ZERO
-            body.freeze = false
+            var ctrl := _collision_controller(part)
+            if ctrl:
+                ctrl.restore_static(part, entry.transform)
+        elif part.has_meta("playlatch_dynamic_body"):
+            var body = part.get_meta("playlatch_dynamic_body")
+            if is_instance_valid(body):
+                _restore_held_layer(body)
+                body.transform = Transform3D(entry.transform.basis.orthonormalized(), entry.transform.origin)
+                body.linear_velocity = Vector3.ZERO
+                body.angular_velocity = Vector3.ZERO
+                body.freeze = false
+                body.sleeping = false
     promoted_parts.clear()
 
 

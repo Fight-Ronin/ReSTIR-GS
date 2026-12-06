@@ -1,13 +1,20 @@
 """Read and extend embedded glTF 2.0 binary assets."""
 import hashlib
 import json
+import os
+from pathlib import Path
 import struct
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 
 
+_COMPONENT_DTYPES = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
+_TYPE_DIMS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+
 def load_glb(path):
-    raw = path.read_bytes()
+    raw = Path(path).read_bytes()
     if len(raw) < 28:
         raise ValueError("Expected an embedded binary glTF 2.0 asset")
     magic, version, total, length, kind = struct.unpack_from("<4sIII4s", raw)
@@ -26,11 +33,41 @@ def load_glb(path):
 
 def array(doc, binary, index):
     acc = doc["accessors"][index]
-    view = doc["bufferViews"][acc["bufferView"]]
-    dtype = {5123: "<u2", 5125: "<u4", 5126: "<f4"}[acc["componentType"]]
-    dim = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
-    return np.frombuffer(binary, dtype, acc["count"]*dim,
-                         view.get("byteOffset", 0)+acc.get("byteOffset", 0)).reshape(-1, dim).copy()
+    dtype = np.dtype(_COMPONENT_DTYPES[acc["componentType"]])
+    dim = _TYPE_DIMS[acc["type"]]
+    count = int(acc["count"])
+    if "bufferView" not in acc:
+        out = np.zeros((count, dim), dtype=dtype)
+    else:
+        view = doc["bufferViews"][acc["bufferView"]]
+        offset = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        stride = view.get("byteStride")
+        elem_bytes = dtype.itemsize * dim
+        if count == 0:
+            out = np.empty((0, dim), dtype=dtype)
+        elif stride and stride != elem_bytes:
+            if stride < elem_bytes:
+                raise ValueError(f"Invalid glTF bufferView byteStride {stride} < {elem_bytes}")
+            raw_bytes = memoryview(binary)[offset:offset + (count - 1) * stride + elem_bytes]
+            strided = np.lib.stride_tricks.as_strided(
+                np.frombuffer(raw_bytes, dtype=np.uint8),
+                shape=(count, elem_bytes),
+                strides=(stride, 1),
+            )
+            out = np.ascontiguousarray(strided).view(dtype).reshape(count, dim).copy()
+        else:
+            out = np.frombuffer(binary, dtype, count * dim, offset).reshape(count, dim).copy()
+    if acc.get("normalized"):
+        ctype = acc["componentType"]
+        if ctype == 5121:
+            out = out.astype(np.float32) / 255.0
+        elif ctype == 5123:
+            out = out.astype(np.float32) / 65535.0
+        elif ctype == 5120:
+            out = np.maximum(out.astype(np.float32) / 127.0, -1.0)
+        elif ctype == 5122:
+            out = np.maximum(out.astype(np.float32) / 32767.0, -1.0)
+    return out
 
 
 def append_bytes(doc, binary, payload):
@@ -52,13 +89,29 @@ def append_array(doc, binary, values, kind, component, target):
 
 
 def save_glb(path, doc, binary):
+    dest = Path(path)
     doc["buffers"][0]["byteLength"] = len(binary)
-    header = json.dumps(doc, separators=(",", ":")).encode()
+    header = json.dumps(doc, separators=(",", ":"), allow_nan=False).encode()
     header += b" " * (-len(header) % 4)
-    binary.extend(bytes(-len(binary) % 4))
-    size = 28 + len(header) + len(binary)
-    path.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, size, len(header), b"JSON") + header
-                     + struct.pack("<I4s", len(binary), b"BIN\0") + binary)
+    bin_pad = bytes(-len(binary) % 4)
+    bin_len = len(binary) + len(bin_pad)
+    size = 28 + len(header) + bin_len
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(dir=dest.parent, prefix=".glb-", suffix=".tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(struct.pack("<4sIII4s", b"glTF", 2, size, len(header), b"JSON"))
+            tmp.write(header)
+            tmp.write(struct.pack("<I4s", bin_len, b"BIN\0"))
+            tmp.write(binary)
+            if bin_pad:
+                tmp.write(bin_pad)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def srgb_to_linear(srgb):
@@ -67,5 +120,5 @@ def srgb_to_linear(srgb):
 
 
 def digest(path):
-    with path.open("rb") as stream:
+    with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

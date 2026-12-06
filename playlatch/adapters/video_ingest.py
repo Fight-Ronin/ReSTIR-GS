@@ -222,7 +222,7 @@ def align_and_scale_poses(views, points, scale_meters=None, room_height_m=2.6):
     return points * scale, float(scale), mode
 
 
-def level_poses_from_depth(views, capture, *, max_views=20, max_tilt_deg=30.0):
+def level_poses_from_depth(views, capture, *, max_views=20, max_tilt_deg=30.0, points=None):
     """Refine world vertical (+Z) using dense depth surface normals (floor/ceiling/tables).
 
     Camera-up averaging alone retains the photographer's average downward pitch on handheld
@@ -307,6 +307,8 @@ def level_poses_from_depth(views, capture, *, max_views=20, max_tilt_deg=30.0):
     rot = Rotation.align_vectors([[0.0, 0.0, 1.0]], [est])[0].as_matrix()
     for v in views:
         v.pose[:3] = rot @ v.pose[:3]
+    if points is not None and len(points):
+        points[:] = points @ rot.T
     return tilt_deg
 
 
@@ -673,7 +675,26 @@ def ingest_video(input_path, output_dir, *, max_frames=48, max_edge=960, matcher
             images.rename(capture / "images")
         metrics = estimate_depth_maps(views, points, capture, depth_dir, depth_backend, mono_model)
         if level_from_depth:
-            level_poses_from_depth(views, capture)
+            tilt_deg = level_poses_from_depth(views, capture, points=points)
+            metrics["level_tilt_deg"] = round(float(tilt_deg), 3)
+            # Re-normalize room_height scale along the newly leveled gravity +Z axis so downward
+            # handheld camera pitch does not inflate vertical span and shrink metric scale.
+            if tilt_deg >= 0.2 and mode == "room_height" and room_height_m is not None and len(points):
+                low, high = np.percentile(points[:, 2], [2, 98])
+                if high - low > 1e-6:
+                    corr = float(room_height_m / (high - low))
+                    if abs(corr - 1.0) > 1e-3:
+                        for v in views:
+                            v.pose[:3, 3] *= corr
+                        points *= corr
+                        scale *= corr
+                        for dpath in (capture / "depth").glob("*.png"):
+                            mm = cv2.imread(str(dpath), cv2.IMREAD_UNCHANGED)
+                            if mm is not None and mm.ndim == 2:
+                                scaled_mm = np.rint(mm.astype(np.float64) * corr).clip(0, 65535).astype(np.uint16)
+                                cv2.imwrite(str(dpath), scaled_mm)
+                        if metrics.get("sparse_dense_median_error_m") is not None:
+                            metrics["sparse_dense_median_error_m"] = float(metrics["sparse_dense_median_error_m"]) * corr
         records = [dict(file_path=f"images/{v.frame.name}",
                         depth_file_path=f"depth/{Path(v.frame.name).stem}.png",
                         timestamp=v.frame.timestamp, fl_x=v.k[0, 0], fl_y=v.k[1, 1],

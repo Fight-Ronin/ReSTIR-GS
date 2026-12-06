@@ -14,6 +14,10 @@ class PendingTranslation extends Node3D:
             if not part.get_meta("playlatch_pending", false):
                 if is_instance_valid(body):
                     body.global_position = part.global_position
+                    body.linear_velocity = Vector3.ZERO
+                    body.angular_velocity = Vector3.ZERO
+                    body.freeze = false
+                    body.sleeping = false
                 set_notify_transform(false)
                 queue_free()
 
@@ -40,7 +44,7 @@ func _ready() -> void:
         if extras.get("visual_only", false):
             part.set_meta("playlatch_visual_only", true)
             continue
-        if extras.get("physics_mode", "static") == "dynamic" and part_id != "RoomShell":
+        if extras.get("physics_mode", "static") == "dynamic" and part_id not in ["SceneShell", "RoomShell"]:
             var room := get_parent()
             if room.has_method("confirm_part") and not room.is_node_ready():
                 # Start at the pose transferred by the revision wrapper's _ready().
@@ -69,7 +73,15 @@ func _ready() -> void:
 
 func _start_revision_body(part: MeshInstance3D) -> void:
     var body := make_dynamic(part)
-    if body and part.get_meta("playlatch_pending", false):
+    if not body:
+        return
+    if part.get_meta("playlatch_blocked", false):
+        body.freeze_mode = RigidBody3D.FREEZE_MODE_STATIC
+        body.freeze = true
+        return
+    if part.get_meta("playlatch_pending", false):
+        body.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
+        body.freeze = true
         var pending := PendingTranslation.new()
         pending.body = body
         part.add_child(pending, false, Node.INTERNAL_MODE_BACK)
@@ -88,7 +100,7 @@ func make_dynamic(part: MeshInstance3D) -> RigidBody3D:
         return null
     var extras := _part_extras(part)
     var part_id := str(part.get_meta("part_id", extras.get("part_id", part.name)))
-    if part_id == "RoomShell" or extras.get("visual_only", false) or part.get_meta("playlatch_visual_only", false):
+    if part_id in ["SceneShell", "RoomShell"] or extras.get("visual_only", false) or part.get_meta("playlatch_visual_only", false):
         return null
     if part.has_meta("playlatch_dynamic_body"):
         var existing = part.get_meta("playlatch_dynamic_body")
@@ -96,22 +108,27 @@ func make_dynamic(part: MeshInstance3D) -> RigidBody3D:
             return existing
 
     var aabb := part.mesh.get_aabb()
+    var part_scale := part.transform.basis.get_scale().abs()
+    var scaled_size := aabb.size * part_scale
+    var scaled_center := aabb.get_center() * part_scale
     var collider := CollisionShape3D.new()
-    if aabb.size[aabb.size.min_axis_index()] >= 0.02:
+    if scaled_size[scaled_size.min_axis_index()] >= 0.02:
         collider.shape = part.mesh.create_convex_shape(true, true)
+        if collider.shape and not part_scale.is_equal_approx(Vector3.ONE):
+            collider.scale = part_scale
     if not collider.shape:
         var box := BoxShape3D.new()
-        box.size = aabb.size.max(Vector3.ONE * 0.04)
+        box.size = scaled_size.max(Vector3.ONE * 0.04)
         collider.shape = box
-        collider.position = aabb.get_center()
+        collider.position = scaled_center
 
     _set_static_disabled(part, true)
     var body := RigidBody3D.new()
     body.name = str(part.name) + "_DynamicBody"
-    body.transform = part.transform
+    body.transform = Transform3D(part.transform.basis.orthonormalized(), part.transform.origin)
     body.center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
-    body.center_of_mass = aabb.get_center()
-    var vol := maxf(aabb.size.x * aabb.size.y * aabb.size.z, 0.005)
+    body.center_of_mass = scaled_center
+    var vol := maxf(scaled_size.x * scaled_size.y * scaled_size.z, 0.005)
     body.mass = clampf(vol * 35.0, 1.0, 40.0)
     body.linear_damp = 0.25
     body.angular_damp = 0.5
@@ -132,8 +149,8 @@ func make_dynamic(part: MeshInstance3D) -> RigidBody3D:
     part.get_parent().add_child(body)
     remote.remote_path = remote.get_path_to(part)
     part.set_meta("playlatch_dynamic_body", body)
-    part.set_meta("playlatch_local_center", aabb.get_center())
-    part.set_meta("playlatch_radius", maxf(aabb.size.length() * 0.5, 0.15))
+    part.set_meta("playlatch_local_center", scaled_center)
+    part.set_meta("playlatch_radius", maxf(scaled_size.length() * 0.5, 0.15))
     return body
 
 

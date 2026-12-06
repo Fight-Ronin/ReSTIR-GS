@@ -32,8 +32,13 @@ def check_reprojection(first: ViewObservation, second: ViewObservation, *, stric
     xyz = backproject(p, z[v, u], first.k, first.world_to_cam)
     e, k = second.world_to_cam, second.k
     cam = xyz @ e[:3, :3].T + e[:3, 3]
-    projected = cam[:, :2]/cam[:, 2:]*k.diagonal()[:2]+k[:2, 2]
-    err = np.linalg.norm(projected-q, axis=1)
+    front = cam[:, 2] > 1e-6
+    cam, q = cam[front], q[front]
+    if len(cam):
+        projected = cam[:, :2]/cam[:, 2:]*k.diagonal()[:2]+k[:2, 2]
+        err = np.linalg.norm(projected-q, axis=1)
+    else:
+        err = np.empty(0, dtype=float)
     result = dict(time_s=times, tracks=len(err),
                   median_px=float(np.median(err)) if len(err) else None,
                   p95_px=float(np.percentile(err, 95)) if len(err) else None)
@@ -200,8 +205,13 @@ def fuse_depth(views, voxel=0.04, *, min_observations=2, method="tetrahedra",
         measured = known & ~free_space
         plane_filled = np.zeros_like(known)
         if complete_planes:
+            plane_kwargs = (
+                dict(envelope_only=True, envelope_frac=0.92, max_extend_voxels=18)
+                if complete_planes == "envelope"
+                else {}
+            )
             cand_coords, cand_vals = surface_completion.propose_plane_shadow_voxels(
-                field, known, free_space,
+                field, known, free_space, **plane_kwargs,
             )
             if len(cand_coords):
                 # Ray-test every proposed shadow-plane voxel against all calibrated views
@@ -369,10 +379,31 @@ def freeze_route(views, route, interval, output, raw_hashes, *, style_normals=No
     else:
         v, f = fuse_depth(views, method="cubes")
     raw_faces = len(f)
-    v, f = simplify(v, f, target_count=min(24000, raw_faces))
+    if complete_planes == "envelope" and completion is not None and provenance["synthesized"].any():
+        # Simplify measured geometry and synthesized envelope patches separately so flat
+        # envelope fill never steals polygon budget from real measured furniture.
+        synth_mask = provenance["synthesized"]
+        f_meas = f[~synth_mask]
+        f_synth = f[synth_mask]
+        parts_v, parts_f = [], []
+        v_off = 0
+        for sub_f, budget in ((f_meas, 24000), (f_synth, 4000)):
+            if not len(sub_f):
+                continue
+            used, inv = np.unique(sub_f, return_inverse=True)
+            sv, sf = simplify(v[used], inv.reshape(-1, 3).astype(np.int32),
+                              target_count=min(budget, len(sub_f)))
+            parts_v.append(sv)
+            parts_f.append(sf + v_off)
+            v_off += len(sv)
+        v = np.vstack(parts_v)
+        f = np.vstack(parts_f)
+    else:
+        v, f = simplify(v, f, target_count=min(24000, raw_faces))
     tri = v[f]
     normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    norms = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.divide(normals, norms, out=np.tile([0.0, 0.0, 1.0], (len(normals), 1)), where=norms > 1e-15)
     if completion is None:
         colors, _ = sample_appearance(v, f, views)
     else:
