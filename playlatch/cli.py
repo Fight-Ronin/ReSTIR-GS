@@ -2,6 +2,7 @@
 import argparse
 from importlib import metadata, util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -32,6 +33,10 @@ def freeze(args):
         extra = dict(complete_planes=True)
     else:
         extra = {}
+    if getattr(args, "voxel", 0.04) != 0.04:
+        extra["voxel"] = args.voxel
+    if getattr(args, "target_faces", 24000) != 24000:
+        extra["target_faces"] = args.target_faces
     args.adapter.freeze(args.raw_dir, args.frozen_dir, complete_holes=args.complete_holes,
                         smooth_iters=args.smooth, **extra)
 
@@ -351,7 +356,7 @@ def assetize_room_cmd(args):
             args.room_dir, selection, source, v1_glb=args.v1_glb, output_glb=args.output_glb,
             part_names=args.parts, providers=providers, max_rounds=args.max_rounds,
             target_fs_max=args.target_fs_max, heal_floor=not args.no_heal_floor, rebake_uv=args.rebake_uv,
-            rebake_size=args.rebake_size, cutout_dir=args.cutout_dir, work_dir=args.work_dir,
+            rebake_size=args.rebake_size, rebake_ao=args.rebake_ao, cutout_dir=args.cutout_dir, work_dir=args.work_dir,
             publish=args.publish, allow_blocked=args.allow_blocked,
             template=args.adapter.TEMPLATE, room_prefix=args.adapter.ROOM_PREFIX, **extra_kwargs,
         )
@@ -395,6 +400,15 @@ def auto_select_cmd(args):
         stats=res.stats,
     )
     print(json.dumps(out, indent=2, allow_nan=False))
+    return 0
+
+
+def rebake_ao_cmd(args):
+    from playlatch.core.texture_bake import rebake_glb_contact_ao
+
+    result = rebake_glb_contact_ao(args.input_glb, args.output_glb, target_parts=None if args.all_parts else args.parts,
+                                   voxel_m=args.voxel_m, ao_strength=args.strength, max_ao_size=args.max_size)
+    print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 
 
@@ -539,6 +553,10 @@ def main(argv=None):
     capture.add_argument("--envelope-planes", action="store_true",
                          help="Complete unobserved voids on outer room envelope planes (floor/ceiling/walls) only, preserving dense furniture")
     capture.add_argument("--smooth", type=int, default=0, metavar="INT", help="Taubin smoothing iterations (default 0)")
+    capture.add_argument("--voxel", type=float, default=0.04, metavar="METERS",
+                         help="TSDF voxel size in metres (default 0.04; use 0.025 for HD detail)")
+    capture.add_argument("--target-faces", type=int, default=24000, metavar="INT",
+                         help="Simplified triangle budget for measured geometry (default 24000; use 60000 for HD)")
     capture.set_defaults(run=freeze)
 
     assess = commands.add_parser("score", help="Score frozen predictions against the capture")
@@ -668,6 +686,7 @@ def main(argv=None):
                           help="Harmonize external PBR baseColor exposure/white-balance to match calibrated room captures")
     assetize.add_argument("--rebake-uv", choices=("auto", "always", "never"), default="auto")
     assetize.add_argument("--rebake-size", type=int, default=1024)
+    assetize.add_argument("--rebake-ao", action="store_true", help="Re-bake RoomShell contact shadows after upgrades")
     assetize.add_argument("--publish", action="store_true", help="Publish through the installed room's revision gate")
     assetize.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
     assetize.add_argument("--report", type=Path)
@@ -710,6 +729,16 @@ def main(argv=None):
     rebake.add_argument("--no-exposure-align", action="store_true", help="Disable per-view exposure alignment")
     rebake.add_argument("--no-inpaint", action="store_true", help="Disable harmonic inpainting of unobserved backfaces")
     rebake.set_defaults(run=rebake_parts_cmd)
+
+    ao = commands.add_parser("rebake-ao", help="Re-bake contact occlusion from the current GLB geometry")
+    ao.add_argument("input_glb", type=Path)
+    ao.add_argument("output_glb", type=Path)
+    ao.add_argument("--parts", nargs="+", default=["RoomShell"], metavar="NAME")
+    ao.add_argument("--all-parts", action="store_true", help="Bake every physical mesh with texture coordinates")
+    ao.add_argument("--voxel-m", type=float, default=0.04)
+    ao.add_argument("--strength", type=float, default=0.85, help="Material strength for newly added occlusion maps")
+    ao.add_argument("--max-size", type=int, default=1024, help="Maximum edge length for newly added occlusion maps")
+    ao.set_defaults(run=rebake_ao_cmd)
 
     audit = commands.add_parser("audit", aliases=("audit-room",),
                                 help="Discover 3D object proposals, defect metrics, and numbered overview")
@@ -786,6 +815,13 @@ def main(argv=None):
             rebake.error("--texture-size must be at least 64")
         if args.max_views < 1:
             rebake.error("--max-views must be at least 1")
+    if args.command == "rebake-ao":
+        if not math.isfinite(args.voxel_m) or args.voxel_m <= 0:
+            ao.error("--voxel-m must be positive and finite")
+        if not 0 <= args.strength <= 1:
+            ao.error("--strength must be between 0 and 1")
+        if args.max_size < 64:
+            ao.error("--max-size must be at least 64")
     if args.command == "freeze" and args.smooth < 0:
         capture.error("--smooth must be nonnegative")
     if hasattr(args, "format") and hasattr(args, "raw_dir"):

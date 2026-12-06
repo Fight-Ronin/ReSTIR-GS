@@ -7,7 +7,7 @@ from tempfile import mkdtemp, NamedTemporaryFile
 from time import perf_counter
 
 from playlatch.core import glb, scene_export, scene_upgrade
-from playlatch.core.texture_bake import rebake_glb_parts
+from playlatch.core.texture_bake import rebake_glb_contact_ao, rebake_glb_parts
 from playlatch.frontends.candidate_providers import collect_candidates
 
 _REAL_UPGRADE_SCENE = scene_upgrade.upgrade_scene
@@ -72,7 +72,7 @@ def assetize_room(
     max_rounds=3, target_fs_max=0.10, heal_floor=True, heal_shadows=False, max_part_texture=None,
     match_scene_lighting=False, rebake_uv="auto", rebake_size=1024, rebake_max_views=64,
     cutout_dir=None, work_dir=None, publish=False, allow_blocked=False, template=None,
-    room_prefix=None, source_revise=None,
+    room_prefix=None, source_revise=None, rebake_ao=False,
 ) -> dict:
     """Return the final GLB, verifier scores and per-round paths for each selected part."""
     started = perf_counter()
@@ -199,10 +199,13 @@ def assetize_room(
             staged.replace(output)
         finally:
             staged.unlink(missing_ok=True)
+    ao_report = rebake_glb_contact_ao(output, output, target_parts=("RoomShell",)) if rebake_ao and upgraded else None
     report = dict(schema_version=1, work_dir=str(work), v1_glb=str(v1), final_v2_glb=str(output), v2_sha256=glb.digest(output),
                   rounds_run=len(rounds), upgraded_parts=upgraded, converged_parts=sorted(converged),
                   rebaked_parts=rebaked, healed_floor_faces=final["healed_floor_faces"], published=False,
                   rounds=rounds, final_parts=final["parts"])
+    if ao_report is not None:
+        report["contact_ao"] = ao_report
     if publish:
         revision = scene_export.revise_scene(room, output, selection, source_revise or source, allow_blocked=allow_blocked,
                                              template=template, room_prefix=room_prefix)

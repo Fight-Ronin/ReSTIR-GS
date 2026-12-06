@@ -19,7 +19,9 @@ from playlatch import cli
 from playlatch.adapters import arkitscenes, polycam, tum_rgbd
 from playlatch.core import glb, room_export
 from playlatch.core.capture import InMemoryCaptureSource, ViewObservation
-from playlatch.core.texture_bake import _rasterize, bake_atlas, bake_pbr_maps, compute_corner_tangents, pack_uv_atlas
+from playlatch.core.texture_bake import (
+    _rasterize, bake_atlas, bake_pbr_maps, compute_corner_tangents, pack_uv_atlas, rebake_glb_contact_ao,
+)
 from playlatch.tests.test_polycam_adapter import freeze_with_tetrahedra, make_transforms
 
 
@@ -105,7 +107,190 @@ def embedded_png(test, doc, binary):
         return np.asarray(png)
 
 
+def contact_room(path, *, pbr=False, size=192):
+    floor = mesh_part("RoomShell", [[-2, 0, -2], [-2, 0, 2], [2, 0, 2], [2, 0, -2]],
+                      [[0, 1, 2], [0, 2, 3]], [180]*3)
+    corners = [[x, y, z] for y in (0., .6) for z in (-.3, .3) for x in (-.3, .3)]
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    faces = [tri for a, b, c, d in quads for tri in ((a, b, c), (a, c, d))]
+    table = mesh_part("Table", corners, faces, [140]*3)
+    table.vertices[:, 0] -= 1
+    parts = [floor, table]
+    uv, _ = pack_uv_atlas(parts, texture_size=size)
+    atlas = np.repeat(np.indices((size, size))[1][..., None], 3, axis=2).astype(np.uint8)
+    maps = {}
+    if pbr:
+        orm, normal, _ = bake_pbr_maps(parts, uv, atlas, texture_size=size)
+        maps = dict(orm_rgb=orm, normal_rgb=normal)
+    table.vertices[:, 0] += 1  # Export local geometry so the placement lives entirely on the glTF node.
+    room_export.write_mesh(path, parts, np.eye(4), atlas_rgb=atlas, uv_per_part=uv, **maps)
+    doc, binary = glb.load_glb(path)
+    doc["nodes"][2]["translation"] = [-1., 0., 0.]
+    glb.save_glb(path, doc, binary)
+    return floor, uv[0]
+
+
+def material_png(doc, binary, info):
+    image = doc["images"][doc["textures"][info["index"]]["source"]]
+    view = doc["bufferViews"][image["bufferView"]]
+    offset = view.get("byteOffset", 0)
+    with Image.open(BytesIO(binary[offset:offset + view["byteLength"]])) as png:
+        return np.array(png)
+
+
 class TextureTests(unittest.TestCase):
+    def test_rebake_contact_ao_tracks_moved_furniture_and_preserves_orm(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        src, moved, dst = (root / name for name in ("original.glb", "moved.glb", "rebaked.glb"))
+        floor, uv = contact_room(src, pbr=True)
+        doc, binary = glb.load_glb(src)
+        original = doc["materials"][0]
+        before = material_png(doc, binary, original["occlusionTexture"])
+        pos, _, face, _ = _rasterize([floor], [uv], before.shape[0])
+
+        def footprint(rgb, x):
+            mask = (face >= 0) & (abs(pos[..., 0] - x) < .3) & (abs(pos[..., 2]) < .3)
+            self.assertGreater(mask.sum(), 100)
+            return rgb[mask, 0].mean() / 255
+
+        old_before, new_before = footprint(before, -1), footprint(before, 1)
+        self.assertLess(old_before, new_before - .15)
+        self.assertGreater(new_before, .90)
+        doc["nodes"][2]["translation"] = [1., 0., 0.]
+        glb.save_glb(moved, doc, binary)
+        report = rebake_glb_contact_ao(moved, dst)
+        self.assertEqual(report["updated_parts"], ["RoomShell"])
+        self.assertEqual(report["parts"]["RoomShell"]["mode"], "orm_update")
+        out, data = glb.load_glb(dst)
+        floor_mat = out["materials"][out["meshes"][0]["primitives"][0]["material"]]
+        self.assertEqual(floor_mat["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"],
+                         floor_mat["occlusionTexture"]["index"])
+        self.assertEqual(floor_mat["normalTexture"], original["normalTexture"])
+        self.assertEqual(out["materials"][0], original)
+        after = material_png(out, data, floor_mat["occlusionTexture"])
+        np.testing.assert_array_equal(after[..., 1:], before[..., 1:])
+        old_after, new_after = footprint(after, -1), footprint(after, 1)
+        self.assertLess(new_after, footprint(after, 0) - .15)
+        self.assertGreater(old_after, .90)
+        self.assertEqual(out["nodes"], doc["nodes"])
+        self.assertEqual(out["accessors"], doc["accessors"])
+        self.assertEqual(data[:len(binary)], binary)
+        for old_mesh, new_mesh in zip(doc["meshes"], out["meshes"], strict=True):
+            attrs = old_mesh["primitives"][0]["attributes"]
+            self.assertEqual(set(attrs), {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT"})
+            self.assertEqual(new_mesh["primitives"][0]["attributes"], attrs)
+        print(f"Footprint mean AO old={old_before:.6f}->{old_after:.6f} new={new_before:.6f}->{new_after:.6f} "
+              f"rebake_s={report['elapsed_s']:.6f}")
+
+    def test_rebake_contact_ao_adds_occlusion_to_basecolor_only_glb_and_cli(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        src, dst = root / "room.glb", root / "rebaked.glb"
+        contact_room(src)
+        before, _ = glb.load_glb(src)
+        self.assertNotIn("occlusionTexture", before["materials"][0])
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(cli.main(["rebake-ao", str(src), str(dst)]), 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["updated_parts"], ["RoomShell"])
+        self.assertEqual(report["parts"]["RoomShell"]["mode"], "occlusion_added")
+        doc, binary = glb.load_glb(dst)
+        self.assertEqual(doc["meshes"][1], before["meshes"][1])
+        self.assertEqual(doc["materials"][0], before["materials"][0])
+        mat = doc["materials"][doc["meshes"][0]["primitives"][0]["material"]]
+        info = mat["occlusionTexture"]
+        self.assertEqual(info["strength"], .85)
+        self.assertEqual({k: v for k, v in mat.items() if k != "occlusionTexture"}, before["materials"][0])
+        rgb = material_png(doc, binary, info)
+        self.assertEqual(rgb.shape, (192, 192, 3))
+        self.assertLess(rgb[..., 0].min(), 220)
+        np.testing.assert_array_equal(rgb[..., 0], rgb[..., 1])
+        np.testing.assert_array_equal(rgb[..., 0], rgb[..., 2])
+        for option, value in (("--voxel-m", "0"), ("--strength", "1.1"), ("--max-size", "63")):
+            with self.subTest(option=option), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                cli.main(["rebake-ao", str(src), str(dst), option, value])
+
+    def test_rebake_contact_ao_indexed_instance_and_rectangular_atlas(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        src = root / "instances.glb"
+        floor, uv = contact_room(src)
+        doc, binary = glb.load_glb(src)
+        # Mirror and translate just the receiver through its parent. Leave a visual-only
+        # instance of the floor and a visual-only table at the opposite footprint.
+        doc["nodes"][1]["name"] = "FloorInstance"
+        doc["nodes"].extend([
+            dict(mesh=0, extras=dict(visual_only=True)),
+            dict(mesh=1, translation=[1, 0, 0], extras=dict(visual_only=True)),
+            dict(children=[1], scale=[-1, 1, 1], translation=[.5, 0, 0]),
+        ])
+        doc["nodes"][0]["children"] = [2, 3, 4, 5]
+        prim = doc["meshes"][0]["primitives"][0]
+        # Store just the four unique floor vertices and share them through an index buffer.
+        prim["indices"] = glb.append_array(doc, binary, floor.faces.ravel().astype("<u2"), "SCALAR", 5123, 34963)
+        for semantic in prim["attributes"]:
+            values = glb.array(doc, binary, prim["attributes"][semantic])[[0, 1, 2, 5]]
+            kind = "VEC2" if semantic == "TEXCOORD_0" else "VEC3"
+            prim["attributes"][semantic] = glb.append_array(doc, binary, values, kind, 5126, 34962)
+            if semantic == "POSITION":
+                doc["accessors"][-1].update(min=values.min(axis=0).tolist(), max=values.max(axis=0).tolist())
+        png = BytesIO()
+        Image.new("RGB", (144, 96)).save(png, format="PNG")
+        doc["images"][0]["bufferView"] = glb.append_bytes(doc, binary, png.getvalue())
+        glb.save_glb(src, doc, binary)
+
+        # Select by part_id; the node name differs. The longest image edge is capped.
+        report = rebake_glb_contact_ao(src, src, max_ao_size=96)
+        self.assertEqual(report["updated_parts"], ["FloorInstance"])
+        self.assertEqual(report["parts"]["FloorInstance"]["size"], [96, 64])
+        out, data = glb.load_glb(src)
+        self.assertEqual(out["nodes"][3:], doc["nodes"][3:])
+        self.assertEqual(out["meshes"][:2], doc["meshes"])
+        mesh = out["meshes"][out["nodes"][1]["mesh"]]
+        mat = out["materials"][mesh["primitives"][0]["material"]]
+        rgb = material_png(out, data, mat["occlusionTexture"])
+        self.assertEqual(rgb.shape, (64, 96, 3))
+        pos, _, face, _ = _rasterize([floor], [uv], 96, 64)
+        world_x = .5 - pos[..., 0]
+        strip = (face >= 0) & (abs(pos[..., 2]) < .3)
+        occupied = rgb[strip & (abs(world_x + 1) < .3), 0].mean() / 255
+        visual_only = rgb[strip & (abs(world_x - 1) < .3), 0].mean() / 255
+        self.assertLess(occupied, visual_only - .15)
+        self.assertGreater(visual_only, .9)
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(cli.main(["rebake-ao", str(src), str(src), "--all-parts", "--max-size", "64"]), 0)
+        again = json.loads(stdout.getvalue())
+        self.assertEqual(again["updated_parts"], ["FloorInstance", "Table"])
+        self.assertEqual(again["parts"]["FloorInstance"]["size"], [96, 64])
+
+    def test_assetize_rebakes_contact_ao_before_publication_only_after_an_upgrade(self):
+        from playlatch.frontends import assetize
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        src = root / "source.glb"
+        contact_room(src)
+        brief = dict(parts=[dict(name="Table", brief_path=str(root / "brief.json"))])
+        for enabled, upgraded in ((True, True), (True, False), (False, True)):
+            with self.subTest(enabled=enabled, upgraded=upgraded):
+                result = dict(upgraded_parts=["Table"] if upgraded else [], healed_floor_faces=0,
+                              parts=[dict(name="Table", upgraded=upgraded, candidates=[])], v2_glb=str(src))
+                published = []
+
+                def revise(room, output, *args, **kwargs):
+                    model, _ = glb.load_glb(output)
+                    mat = model["materials"][model["meshes"][0]["primitives"][0]["material"]]
+                    self.assertEqual("occlusionTexture" in mat, enabled and upgraded)
+                    published.append(glb.digest(output))
+                    return {"published": True}
+
+                with patch.object(assetize.scene_upgrade, "build_part_brief", return_value=brief), \
+                     patch.object(assetize.scene_upgrade, "upgrade_room", return_value=result), \
+                     patch.object(assetize.scene_export, "revise_scene", side_effect=revise):
+                    report = assetize.assetize_room(root, {}, None, v1_glb=src, work_dir=root / "work",
+                                                    max_rounds=1, rebake_uv="never", rebake_ao=enabled, publish=True)
+                self.assertEqual(published, [report["v2_sha256"]])
+                self.assertEqual("contact_ao" in report, enabled and upgraded)
+                if enabled and upgraded:
+                    self.assertEqual(report["contact_ao"]["updated_parts"], ["RoomShell"])
+
     def test_pbr_maps_corner_ao_and_normal_seams(self):
         size = 1024
         faces = [[0, 1, 2], [0, 2, 3]]
@@ -752,6 +937,30 @@ class CapturedRoomTests(unittest.TestCase):
             return cli.godot_executable(None)
         except ValueError as exc:
             self.skipTest(str(exc))
+
+    def test_rebake_contact_ao_godot_import(self):
+        godot = self.godot()
+        work = Path(self.enterContext(TemporaryDirectory()))
+        room = work / "room"
+        result = export_cli(TRIAL / "first", TRIAL / "raw", room, "--textured", "--texture-size", "512",
+                            "--selection", str(MARKS))
+        model = room / "generated" / result["glb"]
+        report = rebake_glb_contact_ao(model, model)
+        shell = report["parts"]["RoomShell"]
+        self.assertEqual((shell["mode"], shell["size"]), ("occlusion_added", [512, 512]))
+        print(f"41069021 RoomShell contact AO valid_texels={shell['valid_texels']} rebake_s={report['elapsed_s']:.6f}")
+        script = '''extends SceneTree
+
+func _initialize():
+    var room = load("res://room.tscn").instantiate()
+    var shell: MeshInstance3D = room.get_node("RoomGeometry/RoomShell")
+    var mat := shell.get_active_material(0) as StandardMaterial3D
+    assert(mat != null and mat.ao_enabled and mat.ao_texture != null)
+    print("ROOM_CONTACT_AO_OK RoomShell AO enabled with texture")
+    room.free()
+    quit()
+'''
+        self.check_import(godot, work, room, script, "ROOM_CONTACT_AO_OK")
 
     def test_godot_pbr_maps_import(self):
         godot = self.godot()

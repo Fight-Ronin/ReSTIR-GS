@@ -1,15 +1,19 @@
 """Pack orthographic UV charts and bake calibrated RGB-D observations into a PNG atlas."""
-from collections import defaultdict
+import base64
+from collections import Counter, defaultdict
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
+from urllib.parse import unquote_to_bytes
 
 import cv2
 import numpy as np
 from PIL import Image
 from scipy.ndimage import distance_transform_edt, gaussian_filter, label as cc_label
 
-from .glb import append_array, append_bytes, load_glb, save_glb, srgb_to_linear
+from .glb import append_array, append_bytes, array, load_glb, save_glb, srgb_to_linear
 from .visibility import depth_buffer
 
 
@@ -283,16 +287,18 @@ def pack_uv_atlas(parts, *, texture_size=2048, gutter_px=4, method="ortho"):
                 chart_count=len(charts), px_per_meter=float(scale), atlas_fill_ratio=float(area))
 
 
-def _rasterize(parts, uv_per_part, size):
-    pos = np.empty((size, size, 3), np.float32)
+def _rasterize(parts, uv_per_part, size, height=None):
+    height = size if height is None else height
+    extent = np.array([size, height])
+    pos = np.empty((height, size, 3), np.float32)
     normal = np.empty_like(pos)
-    face_id = np.full((size, size), -1, np.int32)
+    face_id = np.full((height, size), -1, np.int32)
     part_id = np.full_like(face_id, -1)
     for i, (part, uv) in enumerate(zip(parts, uv_per_part, strict=True)):
         triangles = part.vertices[part.faces]
-        coords = np.asarray(uv, dtype=float).reshape(len(triangles), 3, 2) * size
+        coords = np.asarray(uv, dtype=float).reshape(len(triangles), 3, 2) * extent
         lower = np.maximum(0, np.ceil(coords.min(axis=1) - 0.5).astype(int))
-        upper = np.minimum(size - 1, np.floor(coords.max(axis=1) - 0.5).astype(int))
+        upper = np.minimum(extent - 1, np.floor(coords.max(axis=1) - 0.5).astype(int))
         for f, (a, b, c) in enumerate(coords):
             x0, y0 = lower[f]
             x1, y1 = upper[f]
@@ -694,6 +700,173 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
     return atlas, stats
 
 
+def _contact_geometry(doc, binary, wanted):
+    from .scene_transfer import _transform
+
+    parts, targets = [], []
+
+    def visit(index, parent):
+        node = doc["nodes"][index]
+        extras = node.get("extras")
+        extras = extras if isinstance(extras, dict) else {}
+        if extras.get("visual_only") is True:
+            return
+        world = parent @ _transform(node)
+        if "mesh" in node:
+            reflected = np.linalg.det(world[:3, :3]) < 0
+            selected = wanted is None or node.get("name") in wanted or extras.get("part_id") in wanted
+            for ordinal, prim in enumerate(doc["meshes"][node["mesh"]]["primitives"]):
+                attrs = prim["attributes"]
+                if prim.get("mode", 4) != 4 or "POSITION" not in attrs:
+                    continue
+                local = array(doc, binary, attrs["POSITION"])
+                vertices = local @ world[:3, :3].T + world[:3, 3]
+                indices = array(doc, binary, prim["indices"]) if "indices" in prim else np.arange(len(local))
+                faces = indices.reshape(-1, 3)
+                if not len(faces):
+                    continue
+                if reflected:
+                    faces = faces[:, ::-1]
+                a, b, c = vertices[faces].transpose(1, 0, 2)
+                normals = np.cross(b - a, c - a)
+                normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
+                part = SimpleNamespace(vertices=vertices, faces=faces, normals=normals)
+                parts.append(part)
+                if selected and "TEXCOORD_0" in attrs:
+                    name = node.get("name") or extras.get("part_id") or f"node_{index}"
+                    targets.append((index, ordinal, name, part, attrs["TEXCOORD_0"]))
+        for child in node.get("children", []):
+            visit(child, world)
+
+    for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
+        visit(root, np.eye(4))
+    return parts, targets
+
+
+def _ao_canvas(doc, binary, material, max_size):
+    occlusion = material.get("occlusionTexture")
+    info = occlusion or material.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+    if info is None:
+        side = min(512, max_size)
+        return side, side, None
+    image = doc["images"][doc["textures"][info["index"]]["source"]]
+    if "bufferView" in image:
+        view = doc["bufferViews"][image["bufferView"]]
+        start = view.get("byteOffset", 0)
+        payload = binary[start:start + view["byteLength"]]
+    else:
+        header, data = image["uri"].split(",", 1)
+        payload = unquote_to_bytes(data)
+        if header.endswith(";base64"):
+            payload = base64.b64decode(payload)
+    with Image.open(BytesIO(payload)) as source:
+        w, h = source.size
+        if occlusion is not None:
+            return w, h, np.array(source.convert("RGB"))
+    scale = min(1., max_size / max(w, h))
+    return max(1, round(w * scale)), max(1, round(h * scale)), None
+
+
+def _linear_clamp_sampler(doc):
+    sampler = dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)
+    samplers = doc.setdefault("samplers", [])
+    sampler_idx = next((i for i, s in enumerate(samplers) if sampler.items() <= s.items()), len(samplers))
+    if sampler_idx == len(samplers):
+        samplers.append(sampler)
+    return sampler_idx
+
+
+def _embed_rgb(doc, binary, rgb, name, sampler_idx):
+    png = BytesIO()
+    Image.fromarray(rgb).save(png, format="PNG")
+    images = doc.setdefault("images", [])
+    images.append(dict(bufferView=append_bytes(doc, binary, png.getvalue()), mimeType="image/png", name=name))
+    textures = doc.setdefault("textures", [])
+    textures.append(dict(source=len(images) - 1, sampler=sampler_idx))
+    return len(textures) - 1
+
+
+def rebake_glb_contact_ao(
+    input_glb, output_glb, *, target_parts=("RoomShell",), voxel_m=0.04, ao_strength=0.85, max_ao_size=1024,
+):
+    """Bake contact occlusion in active-scene world space using each receiver's existing UV atlas."""
+    start = perf_counter()
+    max_ao_size = int(max_ao_size)
+    if not np.isfinite(voxel_m) or voxel_m <= 0 or not 0 <= ao_strength <= 1 or max_ao_size < 1:
+        raise ValueError("Require positive finite voxel_m, ao_strength in [0, 1], and a positive max_ao_size")
+    doc, binary = load_glb(Path(input_glb))
+    out_binary = bytearray(binary)
+    parts, targets = _contact_geometry(doc, binary, None if target_parts is None else set(target_parts))
+    vox = voxel_m
+    if parts:
+        density, origin, vox = _surface_density(parts, voxel_m)
+
+    # Count uses across the document, including instances outside the active scene.
+    mesh_uses = Counter(n["mesh"] for n in doc.get("nodes", []) if "mesh" in n)
+    material_uses = Counter(p["material"] for m in doc.get("meshes", []) for p in m["primitives"] if "material" in p)
+    reports = {}
+    for index, ordinal, name, part, uv_accessor in targets:
+        node = doc["nodes"][index]
+        mesh = doc["meshes"][node["mesh"]]
+        prim = mesh["primitives"][ordinal]
+        mat_idx = prim.get("material")
+        material = doc["materials"][mat_idx] if mat_idx is not None else {}
+        w, h, orm = _ao_canvas(doc, binary, material, max_ao_size)
+        uv = array(doc, binary, uv_accessor)[part.faces]
+        pos, normal, face, _ = _rasterize([part], [uv], w, h)
+        valid = face >= 0
+        if not valid.any():
+            continue
+        ao = _ambient_occlusion(pos[valid], normal[valid], density, origin, vox)
+        red = np.empty((h, w), dtype=np.uint8)
+        red[valid] = np.rint(255 * ao).astype(np.uint8)
+        if not valid.all():
+            nearest = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+            red = red[tuple(nearest)]
+        if orm is None:
+            rgb = np.repeat(red[..., None], 3, axis=2)
+        else:
+            orm[..., 0] = red
+            rgb = orm
+        tex_idx = _embed_rgb(doc, out_binary, rgb, f"{name}_contact_ao", _linear_clamp_sampler(doc))
+
+        if mesh_uses[node["mesh"]] > 1:
+            mesh = deepcopy(mesh)
+            mesh_uses[node["mesh"]] -= 1
+            node["mesh"] = len(doc["meshes"])
+            mesh_uses[node["mesh"]] = 1
+            doc["meshes"].append(mesh)
+            material_uses.update(p["material"] for p in mesh["primitives"] if "material" in p)
+            prim = mesh["primitives"][ordinal]
+        if mat_idx is None or material_uses[mat_idx] > 1:
+            material = deepcopy(material)
+            materials = doc.setdefault("materials", [])
+            prim["material"] = len(materials)
+            materials.append(material)
+            if mat_idx is not None:
+                material_uses[mat_idx] -= 1
+            material_uses[prim["material"]] = 1
+        if orm is None:
+            material["occlusionTexture"] = dict(index=tex_idx, strength=float(ao_strength))
+        else:
+            occlusion = material["occlusionTexture"]
+            mr = material.get("pbrMetallicRoughness", {}).get("metallicRoughnessTexture")
+            if mr and mr["index"] == occlusion["index"]:
+                mr["index"] = tex_idx
+            occlusion["index"] = tex_idx
+        stats = dict(size=[w, h], ao_range=[float(ao.min()), float(ao.max())], mean_ao=float(ao.mean()),
+                     valid_texels=int(valid.sum()), mode="orm_update" if orm is not None else "occlusion_added")
+        reports.setdefault(name, []).append(stats)
+
+    # A multi-surface part can use several resolutions and packing modes. Keep every surface's measurements.
+    by_name = {name: stats[0] if len(stats) == 1 else dict(stats[0], primitives=stats)
+               for name, stats in reports.items()}
+    out_path = Path(output_glb)
+    save_glb(out_path, doc, out_binary)
+    return dict(output_glb=str(out_path), updated_parts=sorted(reports), voxel_m=float(vox),
+                elapsed_s=perf_counter() - start, parts=by_name)
+
+
 def rebake_glb_parts(
     input_glb,
     output_glb,
@@ -750,17 +923,7 @@ def rebake_glb_parts(
     for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
         _collect_worlds(root, np.eye(4))
 
-    samplers = doc.setdefault("samplers", [])
-    sampler_idx = next(
-        (i for i, s in enumerate(samplers)
-         if s.get("magFilter") == 9729 and s.get("minFilter") == 9987
-         and s.get("wrapS") == 33071 and s.get("wrapT") == 33071),
-        None,
-    )
-    if sampler_idx is None:
-        sampler_idx = len(samplers)
-        samplers.append(dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071))
-
+    sampler_idx = _linear_clamp_sampler(doc)
     part_reports = {}
     for node in nodes:
         if node.name not in wanted and node.part_id not in wanted:
@@ -780,13 +943,7 @@ def rebake_glb_parts(
             depth_edge_guard=True, inpaint_unbaked=inpaint_unbaked,
             occluders=occluders,
         )
-        png_buf = BytesIO()
-        Image.fromarray(atlas, mode="RGB").save(png_buf, format="PNG")
-        img_bv = append_bytes(doc, out_binary, png_buf.getvalue())
-        img_idx = len(doc.setdefault("images", []))
-        doc["images"].append(dict(bufferView=img_bv, mimeType="image/png", name=f"{node.name}_rebaked"))
-        tex_idx = len(doc.setdefault("textures", []))
-        doc["textures"].append(dict(sampler=sampler_idx, source=img_idx))
+        tex_idx = _embed_rgb(doc, out_binary, atlas, f"{node.name}_rebaked", sampler_idx)
         mat_idx = len(doc.setdefault("materials", []))
         doc["materials"].append(dict(
             name=f"{node.name}_RebakedPBR",
