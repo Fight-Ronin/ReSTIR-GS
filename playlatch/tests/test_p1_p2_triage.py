@@ -494,6 +494,82 @@ class TestP1P2TriageAndQA(unittest.TestCase):
             self.assertTrue((out_dir / "before_after_render.png").is_file())
             self.assertTrue((out_dir / "build_summary.json").is_file())
 
+    def test_envelope_only_plane_completion_fills_floor_without_extending_interior_plane(self):
+        from playlatch.core.surface_completion import propose_plane_shadow_voxels
+
+        shape = (30, 30, 24)
+        field = np.ones(shape, dtype=np.float32)
+        known = np.zeros(shape, dtype=bool)
+        free_space = np.zeros(shape, dtype=bool)
+
+        # Outer floor envelope plane at z = 4 with an unobserved 6x6 central hole.
+        for z in range(2, 8):
+            val = np.clip((z - 4.0) / 3.0, -1.0, 1.0)
+            field[2:28, 2:28, z] = val
+            known[2:28, 2:28, z] = True
+        known[12:18, 12:18, 2:8] = False
+        field[12:18, 12:18, 2:8] = 1.0
+
+        # Interior furniture plane (tabletop) at z = 14 spanning [10:20, 10:20].
+        for z in range(12, 17):
+            val = np.clip((z - 14.0) / 3.0, -1.0, 1.0)
+            field[10:20, 10:20, z] = val
+            known[10:20, 10:20, z] = True
+
+        coords, _ = propose_plane_shadow_voxels(
+            field, known, free_space,
+            max_planes=4, min_plane_voxels=30, max_extend_voxels=8,
+            envelope_frac=0.80, envelope_only=True,
+        )
+        self.assertGreater(len(coords), 0)
+        # Floor hole at z=4 is filled.
+        in_floor_hole = (
+            (coords[:, 0] >= 12) & (coords[:, 0] < 18)
+            & (coords[:, 1] >= 12) & (coords[:, 1] < 18)
+            & (coords[:, 2] >= 2) & (coords[:, 2] <= 6)
+        )
+        self.assertTrue(in_floor_hole.any())
+        # Interior plane near z=14 is strictly untouched.
+        near_interior = coords[:, 2] >= 10
+        self.assertFalse(near_interior.any())
+
+    def test_verify_completion_freespace_trims_single_outlier_but_blocks_multiview_violation(self):
+        from playlatch.core.scene_transfer import MeshNode, _verify_completion_freespace
+
+        tris = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], float)
+        node = MeshNode(0, "Part", "Part", tris)
+        ref = dict(bbox_min=[-0.5, -0.5, -0.5], bbox_max=[1.5, 1.5, 1.5])
+
+        def _make_view(fs_fraction: float):
+            h, w = 20, 20
+            depth = np.full((h, w), 2.0, float)
+            face = np.zeros((h, w), np.int32)
+            owners = np.array([0], np.int32)
+            z = np.full((h, w), 2.0, float)
+            n_bad = int(round(h * w * fs_fraction))
+            if n_bad > 0:
+                z.ravel()[:n_bad] = 2.8  # observed depth behind rendered mesh -> free-space intrusion
+            return z, (depth, face, owners)
+
+        # Case A: 4 views, 3 clean (5%-10%) + 1 severely drifted outlier (65%) -> trims 1 outlier & passes.
+        views_a = [_make_view(0.05), _make_view(0.08), _make_view(0.10), _make_view(0.65)]
+        res_a = _verify_completion_freespace([node], 0, ref, views_a)
+        self.assertEqual(res_a["dropped_outlier_views"], 1)
+        self.assertEqual(res_a["views_with_depth"], 3)
+        self.assertTrue(res_a["verified"])
+
+        # Case B: 4 views, 2 clean + 2 bad (adversarial / real defect) -> 0 dropped & blocked.
+        views_b = [_make_view(0.05), _make_view(0.05), _make_view(0.55), _make_view(0.60)]
+        res_b = _verify_completion_freespace([node], 0, ref, views_b)
+        self.assertEqual(res_b["dropped_outlier_views"], 0)
+        self.assertFalse(res_b["verified"])
+
+        # Case C: only 3 views, 1 bad -> never trims below 4 views -> blocked.
+        views_c = [_make_view(0.05), _make_view(0.08), _make_view(0.65)]
+        res_c = _verify_completion_freespace([node], 0, ref, views_c)
+        self.assertEqual(res_c["dropped_outlier_views"], 0)
+        self.assertFalse(res_c["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

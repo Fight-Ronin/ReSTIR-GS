@@ -178,7 +178,7 @@ class TextureTests(unittest.TestCase):
             np.testing.assert_allclose(np.linalg.norm(tangent[:, :3], axis=1), 1., atol=1e-6)
             np.testing.assert_allclose((normals * tangent[:, :3]).sum(axis=1), 0., atol=1e-6)
             np.testing.assert_allclose(tangent[:, 0], sign)
-            np.testing.assert_array_equal(tangent[:, 3], -sign)
+            np.testing.assert_array_equal(tangent[:, 3], sign)
 
         check_frame(doc, binary, 1)
         part = wall()
@@ -634,6 +634,87 @@ class TextureTests(unittest.TestCase):
                                        texture_size=136, packing=stats)
         self.assertGreater(bake_stats["baked_texels"], 5000)
         np.testing.assert_allclose(atlas.mean(axis=(0, 1)), [190, 140, 90], atol=2.0)
+
+    def test_pbr_normal_map_opengl_y_up_convention(self):
+        # Bright Gaussian bump in the center of a flat wall atlas must produce OpenGL Y+ (green-up):
+        # left slope R < 128, right slope R > 128, top slope G > 128, bottom slope G < 128.
+        size = 136
+        part = wall()
+        uv, _ = pack_uv_atlas([part], texture_size=size)
+        yy, xx = np.indices((size, size), dtype=np.float32)
+        bump = 40.0 + 200.0 * np.exp(-((xx - 68.0) ** 2 + (yy - 68.0) ** 2) / (2.0 * 6.0 ** 2))
+        atlas = np.repeat(np.rint(bump).astype(np.uint8)[..., None], 3, axis=2)
+        _, normal, _ = bake_pbr_maps([part], uv, atlas, texture_size=size)
+        self.assertLess(int(normal[68, 62, 0]), 110)     # Left slope tilts -X
+        self.assertGreater(int(normal[68, 74, 0]), 146)  # Right slope tilts +X
+        self.assertGreater(int(normal[62, 68, 1]), 146)  # Top slope tilts +Y_opengl (green-up)
+        self.assertLess(int(normal[74, 68, 1]), 110)     # Bottom slope tilts -Y_opengl
+
+    def test_rebake_glb_parts_preserves_mirrored_node_winding_and_normals(self):
+        from playlatch.core.texture_bake import rebake_glb_parts
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        in_glb, out_glb = root / "mirrored.glb", root / "rebaked.glb"
+        # Single local triangle on +X face (outward local normal = +X), mirrored via node scale [-1, 1, 1].
+        pos = np.array([[1.0, -0.5, 2.0], [1.0, 0.5, 2.0], [1.0, 0.0, 2.5]], dtype="<f4")
+        nrm = np.tile(np.array([[1.0, 0.0, 0.0]], dtype="<f4"), (3, 1))
+        doc = dict(
+            asset={"version": "2.0"}, scene=0, scenes=[dict(nodes=[0])],
+            nodes=[dict(name="MirroredPart", mesh=0, scale=[-1.0, 1.0, 1.0], extras={"part_id": "MirroredPart"})],
+            meshes=[], buffers=[{}], bufferViews=[], accessors=[],
+        )
+        binary = bytearray()
+        p_acc = glb.append_array(doc, binary, pos, "VEC3", 5126, 34962)
+        doc["accessors"][p_acc].update(min=pos.min(axis=0).tolist(), max=pos.max(axis=0).tolist())
+        n_acc = glb.append_array(doc, binary, nrm, "VEC3", 5126, 34962)
+        doc["meshes"].append(dict(name="MirroredPart", primitives=[dict(attributes=dict(POSITION=p_acc, NORMAL=n_acc), mode=4)]))
+        glb.save_glb(in_glb, doc, binary)
+
+        view = ViewObservation(0, (160, 160), K, np.eye(4),
+                               np.full((160, 160, 3), [120, 180, 220], np.uint8),
+                               np.full((160, 160), 2.2))
+        source = InMemoryCaptureSource([view], capture_to_gltf=np.eye(4))
+        rebake_glb_parts(in_glb, out_glb, source, ["MirroredPart"], texture_size=64, uv_packer="ortho")
+        out_doc, out_bin = glb.load_glb(out_glb)
+        attr = out_doc["meshes"][out_doc["nodes"][0]["mesh"]]["primitives"][0]["attributes"]
+        out_pos = glb.array(out_doc, out_bin, attr["POSITION"])
+        out_nrm = glb.array(out_doc, out_bin, attr["NORMAL"])
+        geom_n = np.cross(out_pos[1] - out_pos[0], out_pos[2] - out_pos[0])
+        geom_n /= np.linalg.norm(geom_n)
+        # Local geometric winding and stored local normal must both match original outward +X!
+        np.testing.assert_allclose(geom_n, [1.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(out_nrm, np.tile([1.0, 0.0, 0.0], (3, 1)), atol=1e-5)
+
+    def test_glb_strided_normalized_array_and_atomic_nan_rejection(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        # Interleaved bufferView: [vec2 float32 (8B) | 4B padding | uint8x4 normalized (4B)] stride = 16B.
+        raw = bytearray()
+        for i in range(3):
+            raw.extend(np.array([float(i), float(i + 1)], dtype="<f4").tobytes())
+            raw.extend(b"\x00\x00\x00\x00")
+            raw.extend(bytes([0, 128, 255, 255]))
+        doc = dict(
+            asset={"version": "2.0"}, buffers=[{"byteLength": len(raw)}],
+            bufferViews=[dict(buffer=0, byteOffset=0, byteLength=len(raw), byteStride=16)],
+            accessors=[
+                dict(bufferView=0, byteOffset=0, count=3, componentType=5126, type="VEC2"),
+                dict(bufferView=0, byteOffset=12, count=3, componentType=5121, type="VEC4", normalized=True),
+            ],
+            scenes=[dict(nodes=[])], scene=0, nodes=[],
+        )
+        uv = glb.array(doc, raw, 0)
+        rgba = glb.array(doc, raw, 1)
+        np.testing.assert_allclose(uv, [[0, 1], [1, 2], [2, 3]])
+        np.testing.assert_allclose(rgba[0], [0.0, 128 / 255.0, 1.0, 1.0], atol=1e-6)
+
+        good_path = root / "ok.glb"
+        glb.save_glb(good_path, doc, raw)
+        original_bytes = good_path.read_bytes()
+        bad_doc = dict(doc, extras={"bad": float("nan")})
+        with self.assertRaises(ValueError):
+            glb.save_glb(good_path, bad_doc, raw)
+        # Atomic failure leaves previously saved file untouched.
+        self.assertEqual(good_path.read_bytes(), original_bytes)
 
 
 RUNTIME_PROBE = '''extends SceneTree

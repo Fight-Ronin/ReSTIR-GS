@@ -18,8 +18,8 @@ from PIL import Image, ImageDraw
 from playlatch.core import glb
 from playlatch.core.capture import CaptureSource
 from playlatch.core.reconstruct import depth_buffer
-from playlatch.core.room_transfer import _transform, mesh_nodes
-from playlatch.core.room_upgrade import _sample_observing_views
+from playlatch.core.scene_transfer import _transform, mesh_nodes
+from playlatch.core.scene_upgrade import _sample_observing_views
 
 
 def _parse_tscn_positions(room_tscn: Path | None) -> dict[str, np.ndarray]:

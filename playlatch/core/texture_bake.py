@@ -185,21 +185,40 @@ def _pack_uv_xatlas(parts, *, texture_size=2048, gutter_px=4):
     pack_opts.bilinear = True
     pack_opts.blockAlign = True
     atlas.generate(pack_options=pack_opts)
+    atlas_count = int(getattr(atlas, "atlas_count", 1))
+    if atlas_count > 1:
+        pack_opts.resolution = 0
+        atlas.generate(pack_options=pack_opts)
+        atlas_count = int(getattr(atlas, "atlas_count", 1))
+        if atlas_count > 1:
+            raise RuntimeError(f"xatlas produced {atlas_count} atlas pages; single-page packing required")
     w = max(int(atlas.width), 1)
     h = max(int(atlas.height), 1)
-    scale_x, scale_y = float(w), float(h)
+    side = float(max(w, h))
+
+    raw_meshes = []
+    global_max = 0.0
+    for mesh_idx, part_idx in enumerate(non_empty):
+        _, indices, verts_uv = atlas[mesh_idx]
+        verts_uv = np.asarray(verts_uv, dtype=np.float64)
+        if len(verts_uv):
+            global_max = max(global_max, float(verts_uv.max()))
+        raw_meshes.append((part_idx, np.asarray(indices, dtype=np.int64), verts_uv))
+    pixel_coords = global_max > 1.01
 
     uvs = [np.empty((0, 2), dtype=np.float32) for _ in parts]
     total_uv_area = 0.0
     total_world_area = 0.0
-    for mesh_idx, part_idx in enumerate(non_empty):
-        _, indices, verts_uv = atlas[mesh_idx]
+    for part_idx, indices, verts_uv in raw_meshes:
         part = parts[part_idx]
-        verts_uv = np.asarray(verts_uv, dtype=np.float64)
-        if len(verts_uv) and verts_uv.max() > 1.01:
-            verts_uv = np.column_stack((verts_uv[:, 0] / scale_x, verts_uv[:, 1] / scale_y))
+        if len(verts_uv):
+            if pixel_coords:
+                verts_uv = verts_uv / side
+            elif w != h:
+                # Preserve isotropic aspect ratio when xatlas normalized u by width and v by height.
+                verts_uv = np.column_stack((verts_uv[:, 0] * (w / side), verts_uv[:, 1] * (h / side)))
         verts_uv = np.clip(verts_uv, 0.0, 1.0)
-        corners = verts_uv[np.asarray(indices, dtype=np.int64).ravel()].reshape(-1, 3, 2)
+        corners = verts_uv[indices.ravel()].reshape(-1, 3, 2)
         if len(corners) != len(part.faces):
             raise RuntimeError(f"xatlas returned {len(corners)} faces for {len(part.faces)} input faces")
         total_uv_area += float(np.abs(_cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])).sum() * 0.5)
@@ -234,6 +253,9 @@ def pack_uv_atlas(parts, *, texture_size=2048, gutter_px=4, method="ortho"):
         except ImportError:
             if method == "xatlas":
                 raise RuntimeError("method='xatlas' requires the optional 'xatlas' package (pip install xatlas)")
+        except RuntimeError:
+            if method == "xatlas":
+                raise
     uvs = [np.empty((len(p.faces), 3, 2), dtype=np.float32) for p in parts]
     isolated = [set() for _ in parts]
     while True:
@@ -303,7 +325,10 @@ def compute_corner_tangents(positions, normals, uvs):
     det = _cross(uv1, uv2)
     inv = np.divide(1., det, out=np.zeros_like(det), where=abs(det) > 1e-12)[:, None]
     t = ((e1 * uv2[:, 1:2] - e2 * uv1[:, 1:2]) * inv)[:, None, :]
-    b = ((e2 * uv1[:, 0:1] - e1 * uv2[:, 0:1]) * inv)[:, None, :]
+    # glTF UV (0, 0) is top-left (+v points down in PNG rows), while glTF 2.0 / Godot 4
+    # normalTexture uses OpenGL Y+ (green-up, pointing along -∂P/∂v). Align bitangent B = (N x T) * w
+    # with -∂P/∂v to match MikkTSpace / Godot SurfaceTool.generate_tangents().
+    b_up = -((e2 * uv1[:, 0:1] - e1 * uv2[:, 0:1]) * inv)[:, None, :]
     t = t - n * np.sum(n * t, axis=2, keepdims=True)
     length = np.linalg.norm(t, axis=2)
     usable = length > 1e-8
@@ -315,7 +340,7 @@ def compute_corner_tangents(positions, normals, uvs):
     t[~usable] = fallback / np.linalg.norm(fallback, axis=1, keepdims=True)
     result = np.empty((*p.shape[:2], 4), dtype="<f4")
     result[..., :3] = t
-    result[..., 3] = np.where(usable & (np.sum(np.cross(n, t) * b, axis=2) < 0), -1, 1)
+    result[..., 3] = np.where(usable & (np.sum(np.cross(n, t) * b_up, axis=2) < 0), -1, 1)
     return result.reshape(-1, 4)
 
 
@@ -411,9 +436,11 @@ def bake_pbr_maps(parts, uv_per_part, atlas_rgb, *, texture_size=2048, voxel_m=0
     interior = valid & (cv2.erode(ids, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=-1)
                         == cv2.dilate(ids, kernel))
     normal = np.ones((*lum.shape, 3), np.float32)
-    for channel, (dx, dy) in enumerate(((1, 0), (0, 1))):
+    # glTF 2.0 / OpenGL Y+ normal map convention: +X = +u (right), +Y = -v (up in PNG rows).
+    # For a bright bump: dh/dx > 0 on left slope -> nx < 0; dh/dy > 0 on top slope -> ny > 0 (green-up).
+    for channel, (dx, dy, sign) in enumerate(((1, 0, -1.0), (0, 1, 1.0))):
         grad = cv2.Scharr(lum, cv2.CV_32F, dx, dy) / 32.
-        normal[..., channel] = np.where(interior, -2.5 * normal_strength * grad, 0.)
+        normal[..., channel] = np.where(interior, sign * 2.5 * normal_strength * grad, 0.)
     normal /= np.linalg.norm(normal, axis=2, keepdims=True)
     normal_rgb = np.rint((normal * 0.5 + 0.5) * 255).clip(0, 255).astype(np.uint8)
 
@@ -426,7 +453,7 @@ def bake_pbr_maps(parts, uv_per_part, atlas_rgb, *, texture_size=2048, voxel_m=0
 
 
 def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, *, relaxed,
-                 depth_edge=None, linear_blend=False, exposure_gain=1.0):
+                 depth_edge=None, linear_blend=False, exposure_gain=1.0, rgb_img=None):
     pose = view.world_to_cam
     cam = pos @ pose[:3, :3].T + pose[:3, 3]
     z = cam[:, 2]
@@ -454,8 +481,10 @@ def _sample_view(view, depth, eye, pos, normal, two_sided, rgb_sum, weight_sum, 
     weights = cosine[ids]**2 / (z[ids]**2 + 0.05) if relaxed else cosine[ids]**6 / (z[ids]**3 + 0.01)
     # Test each bilinear tap as well as the central depth sample so a foreground
     # silhouette cannot tint a visible background texel at a subpixel boundary.
-    inv_gain = 1.0 / max(float(exposure_gain), 1e-3)
-    rgb_img = srgb_to_linear(view.rgb) * inv_gain if linear_blend else view.rgb.astype(np.float32) * inv_gain
+    if rgb_img is None:
+        inv_gain = 1.0 / max(float(exposure_gain), 1e-3)
+        rgb_img = (srgb_to_linear(view.rgb).astype(np.float32) * inv_gain
+                   if linear_blend else view.rgb.astype(np.float32) * inv_gain)
     for offset in ((0, 0), (1, 0), (0, 1), (1, 1)):
         pixel = np.minimum(base + offset, bounds)
         x, y = pixel.T
@@ -625,11 +654,14 @@ def bake_atlas(parts, uv_per_part, source, fit_stamps, *, texture_size=2048, max
         rgb_sum = np.zeros_like(points)
         weight_sum = np.zeros(len(points), np.float32)
         for v_idx, (view, depth, eye, edge) in enumerate(views_data):
+            inv_gain = 1.0 / max(float(gains[v_idx]), 1e-3)
+            rgb_img = (srgb_to_linear(view.rgb).astype(np.float32) * inv_gain
+                       if use_linear else view.rgb.astype(np.float32) * inv_gain)
             for start_id in range(0, len(points), 131072):
                 s = slice(start_id, start_id + 131072)
                 _sample_view(view, depth, eye, points[s], normals[s], sides[s], rgb_sum[s], weight_sum[s],
                              relaxed=relaxed, depth_edge=edge, linear_blend=use_linear,
-                             exposure_gain=gains[v_idx])
+                             exposure_gain=gains[v_idx], rgb_img=rgb_img)
         baked = weight_sum > 0
         avg = rgb_sum[baked] / weight_sum[baked, None]
         if use_linear:
@@ -681,8 +713,8 @@ def rebake_glb_parts(
     Preserves every non-target node (including RoomShell's existing UV atlas and materials)
     as well as each target node's local glTF transform/pivot so edit transfer stays exact.
     """
-    from .room_export import MeshPart, smooth_corner_normals
-    from .room_transfer import _transform, mesh_nodes
+    from .scene_export import MeshPart, smooth_corner_normals
+    from .scene_transfer import _transform, mesh_nodes
 
     start = perf_counter()
     doc, binary = load_glb(Path(input_glb))
@@ -763,21 +795,20 @@ def rebake_glb_parts(
         ))
 
         # Map world capture-space corners back into the node's exact local glTF frame (preserving pivot!).
+        # mesh_nodes preserves each primitive's original local triangle winding when mapping local -> capture,
+        # so mapping capture -> local must keep the exact same winding and flip the transformed normal sign
+        # when det(lin) < 0 so mirrored nodes retain outward local normals.
         world_to_local_gltf = np.linalg.inv(node_world[node.index]) @ transform
         lin = world_to_local_gltf[:3, :3]
-        reverse_winding = float(np.linalg.det(lin)) < 0
+        det_sign = -1.0 if float(np.linalg.det(lin)) < 0 else 1.0
         corners_cap = target_part.vertices[target_part.faces]  # (F, 3, 3)
         corner_normals_cap = smooth_corner_normals(
             target_part.vertices, target_part.faces, target_part.normals, crease_deg=crease_deg
         ).reshape(len(target_part.faces), 3, 3)
         corner_uv = uvs[0].reshape(len(target_part.faces), 3, 2)
-        if reverse_winding:
-            corners_cap = corners_cap[:, ::-1]
-            corner_normals_cap = corner_normals_cap[:, ::-1]
-            corner_uv = corner_uv[:, ::-1]
         pos_local = (corners_cap.reshape(-1, 3) @ lin.T + world_to_local_gltf[:3, 3]).astype("<f4")
         norm_tf = np.linalg.inv(lin).T
-        norm_local = corner_normals_cap.reshape(-1, 3) @ norm_tf.T
+        norm_local = (corner_normals_cap.reshape(-1, 3) @ norm_tf.T) * det_sign
         norm_local /= np.maximum(np.linalg.norm(norm_local, axis=1, keepdims=True), 1e-20)
         norm_local = norm_local.astype("<f4")
         uv_local = corner_uv.reshape(-1, 2).astype("<f4")

@@ -26,7 +26,12 @@ def smoke(args):
 
 
 def freeze(args):
-    extra = dict(complete_planes=True) if args.complete_planes else {}
+    if getattr(args, "envelope_planes", False):
+        extra = dict(complete_planes="envelope")
+    elif args.complete_planes:
+        extra = dict(complete_planes=True)
+    else:
+        extra = {}
     args.adapter.freeze(args.raw_dir, args.frozen_dir, complete_holes=args.complete_holes,
                         smooth_iters=args.smooth, **extra)
 
@@ -302,7 +307,7 @@ def _open_capture_source(adapter, raw_dir, *, filter_confidence=True):
 
     stack = ExitStack()
     if hasattr(adapter, "PolycamSource"):
-        source = stack.enter_context(adapter.PolycamSource(raw_dir))
+        source = stack.enter_context(adapter.PolycamSource(raw_dir, filter_confidence=filter_confidence))
     elif hasattr(adapter, "TUMSource"):
         source = stack.enter_context(adapter.TUMSource(raw_dir))
     elif hasattr(adapter, "CaptureReader") and hasattr(adapter, "ARKitScenesSource"):
@@ -364,6 +369,8 @@ def auto_select_cmd(args):
     existing = None
     if args.append and args.output_selection.is_file():
         existing = json.loads(args.output_selection.read_text())
+        if hasattr(args.adapter, "normalize_legacy_selection"):
+            existing = args.adapter.normalize_legacy_selection(existing)
     neg_pts = [tuple(pair) for pair in (args.neg_point or ())]
     stack, source = _open_capture_source(args.adapter, args.raw_dir)
     with stack:
@@ -408,11 +415,11 @@ def rebake_parts_cmd(args):
 
 
 def audit_room_cmd(args):
-    from playlatch.frontends.room_audit import audit_room
+    from playlatch.frontends.scene_audit import audit_scene
 
     stack, source = _open_capture_source(args.adapter, args.raw_dir)
     with stack:
-        res = audit_room(
+        res = audit_scene(
             args.frozen_dir, source, output_dir=args.output_dir,
             max_proposals=args.max_proposals, sample_views=args.sample_views,
             capture_id=args.capture_id,
@@ -422,10 +429,10 @@ def audit_room_cmd(args):
 
 
 def plan_room_cmd(args):
-    from playlatch.frontends.room_plan import plan_room
+    from playlatch.frontends.scene_plan import plan_scene
 
     key = os.environ.get(args.api_key_env) if args.api_key_env else None
-    plan = plan_room(
+    plan = plan_scene(
         args.audit_json,
         planner=args.planner,
         budget_cloud_calls=args.budget_cloud_calls,
@@ -454,13 +461,13 @@ def render_qa_cmd(args):
 
 
 def build_room_cmd(args):
-    from playlatch.frontends.build_room import VIDEO_EXTS, build_room
+    from playlatch.frontends.build_scene import VIDEO_EXTS, build_scene
 
     if args.input_path.is_file() and args.input_path.suffix.lower() in VIDEO_EXTS:
         adapter = get_adapter("polycam", args.input_path)
     else:
         adapter = get_adapter(args.format, args.input_path)
-    res = build_room(
+    res = build_scene(
         args.input_path, args.output_dir,
         adapter=adapter,
         open_source_fn=_open_capture_source,
@@ -512,7 +519,8 @@ def main(argv=None):
     ingest.add_argument("--matcher", choices=("auto", "sequential", "exhaustive"), default="auto",
                         help="Sequences of up to 30 frames always use exhaustive matching")
     ingest.add_argument("--scale-meters", type=float, help="Metres per SfM unit, overriding the height estimate")
-    ingest.add_argument("--room-height-m", type=float, default=2.6, help="Estimated vertical scene span in metres")
+    ingest.add_argument("--scene-height-m", "--room-height-m", dest="room_height_m", type=float, default=2.6,
+                        help="Estimated vertical scene span in metres")
     ingest.add_argument("--depth-dir", type=Path, help="Aligned single-channel uint16 PNGs in millimetres")
     ingest.add_argument("--depth-backend", choices=("auto", "mono-sfm", "stereo"), default="auto",
                         help="Use local monocular depth when available, or select a backend explicitly")
@@ -528,6 +536,8 @@ def main(argv=None):
     capture.add_argument("--complete-holes", action="store_true", help="Fill small gaps in the fused surface")
     capture.add_argument("--complete-planes", action="store_true",
                          help="Extend dominant planes across unobserved shadow voids (strictly preserving free space)")
+    capture.add_argument("--envelope-planes", action="store_true",
+                         help="Complete unobserved voids on outer room envelope planes (floor/ceiling/walls) only, preserving dense furniture")
     capture.add_argument("--smooth", type=int, default=0, metavar="INT", help="Taubin smoothing iterations (default 0)")
     capture.set_defaults(run=freeze)
 
@@ -537,7 +547,8 @@ def main(argv=None):
     assess.add_argument("--ffmpeg", metavar="PATH", help="Report the static preview in place of the retired style video")
     assess.set_defaults(run=score)
 
-    picker = commands.add_parser("pick-room", help="Draw and preview fit-frame selections in a local browser")
+    picker = commands.add_parser("pick", aliases=("pick-room",),
+                                 help="Draw and preview fit-frame selections in a local browser")
     picker.add_argument("frozen_dir", type=Path)
     picker.add_argument("raw_dir", type=Path)
     picker.add_argument("output_selection", type=Path)
@@ -547,7 +558,8 @@ def main(argv=None):
     picker.add_argument("--no-browser", action="store_true", help="Print the URL without opening the browser")
     picker.set_defaults(run=pick_room)
 
-    room = commands.add_parser("export-room", help="Export a frozen room as a Godot project")
+    room = commands.add_parser("export", aliases=("export-room",),
+                               help="Export a frozen scene as a Godot project")
     room.add_argument("frozen_dir", type=Path)
     room.add_argument("raw_dir", type=Path)
     room.add_argument("project_dir", type=Path)
@@ -567,14 +579,16 @@ def main(argv=None):
                       help="Save a JPEG or PNG comparing each fit selection with the visible exported faces")
     room.set_defaults(run=export_room)
 
-    launch = commands.add_parser("open-room", help="Import room assets, then open the Godot preview or editor")
-    launch.add_argument("room_dir", type=Path, metavar="ROOM_DIR")
+    launch = commands.add_parser("open", aliases=("open-room",),
+                                 help="Import scene assets, then open the Godot preview or editor")
+    launch.add_argument("room_dir", type=Path, metavar="SCENE_DIR")
     launch.add_argument("--godot", metavar="PATH", help="Path to the Godot executable")
     launch.add_argument("--editor", action="store_true", help="Open the editor after import")
     launch.add_argument("--import-only", action="store_true", help="Exit after importing the room assets")
     launch.set_defaults(run=open_room)
 
-    check = commands.add_parser("check-room", help="Verify a room through edit, reopen and re-export")
+    check = commands.add_parser("check", aliases=("check-room",),
+                                help="Verify a scene through edit, reopen and re-export")
     check.add_argument("frozen_dir", type=Path)
     check.add_argument("raw_dir", type=Path)
     check.add_argument("output_dir", type=Path)
@@ -582,11 +596,13 @@ def main(argv=None):
     check.add_argument("--ffmpeg", default="ffmpeg", metavar="PATH", help="FFmpeg executable (default: ffmpeg)")
     check.set_defaults(run=check_room)
 
-    transfer = commands.add_parser("transfer-room", help="Match room edits against a revised GLB")
+    transfer = commands.add_parser("transfer", aliases=("transfer-room",),
+                                   help="Match scene edits against a revised GLB")
     add_transfer_arguments(transfer)
     transfer.set_defaults(run=transfer_room)
 
-    revise = commands.add_parser("revise-room", help="Publish matched edits into an installed room")
+    revise = commands.add_parser("revise", aliases=("revise-room",),
+                                 help="Publish matched edits into an installed scene")
     revise.add_argument("room_dir", type=Path)
     revise.add_argument("v2_glb", type=Path)
     revise.add_argument("selection", type=Path)
@@ -595,7 +611,8 @@ def main(argv=None):
     revise.add_argument("--allow-blocked", action="store_true", help="Publish with blocked edits disabled")
     revise.set_defaults(run=revise_room)
 
-    upgrade = commands.add_parser("upgrade-room", help="Upgrade rough scanned parts into verified clean low-poly v2 GLB")
+    upgrade = commands.add_parser("upgrade", aliases=("upgrade-room",),
+                                  help="Upgrade rough scanned parts into verified clean low-poly v2 GLB")
     upgrade.add_argument("v1_glb", type=Path)
     upgrade.add_argument("selection", type=Path)
     upgrade.add_argument("raw_dir", type=Path)
@@ -620,7 +637,8 @@ def main(argv=None):
     upgrade.add_argument("--report", type=Path, metavar="PATH", help="Write candidate scores and verification JSON")
     upgrade.set_defaults(run=upgrade_room_cmd)
 
-    assetize = commands.add_parser("assetize-room", help="Generate, verify and repair room assets, then optionally publish")
+    assetize = commands.add_parser("assetize", aliases=("assetize-room",),
+                                   help="Generate, verify and repair scene assets, then optionally publish")
     assetize.add_argument("room_dir", type=Path)
     assetize.add_argument("selection", type=Path)
     assetize.add_argument("raw_dir", type=Path)
@@ -693,7 +711,8 @@ def main(argv=None):
     rebake.add_argument("--no-inpaint", action="store_true", help="Disable harmonic inpainting of unobserved backfaces")
     rebake.set_defaults(run=rebake_parts_cmd)
 
-    audit = commands.add_parser("audit-room", help="Discover 3D interior object proposals, defect metrics, and numbered overview")
+    audit = commands.add_parser("audit", aliases=("audit-room",),
+                                help="Discover 3D object proposals, defect metrics, and numbered overview")
     audit.add_argument("frozen_dir", type=Path)
     audit.add_argument("raw_dir", type=Path)
     audit.add_argument("output_dir", type=Path)
@@ -702,7 +721,8 @@ def main(argv=None):
     audit.add_argument("--capture-id")
     audit.set_defaults(run=audit_room_cmd)
 
-    plan = commands.add_parser("plan-room", help="Rank audit-room proposals by worth and route into detailization tiers")
+    plan = commands.add_parser("plan", aliases=("plan-room",),
+                               help="Rank audit proposals by worth and route into detailization tiers")
     plan.add_argument("audit_json", type=Path)
     plan.add_argument("output_plan", type=Path)
     plan.add_argument("--planner", choices=("heuristic", "vlm"), default="heuristic")
@@ -719,12 +739,13 @@ def main(argv=None):
     rqa.add_argument("raw_dir", type=Path)
     rqa.add_argument("output_png", type=Path)
     rqa.add_argument("--selection", type=Path)
-    rqa.add_argument("--room-tscn", type=Path)
+    rqa.add_argument("--scene-tscn", "--room-tscn", dest="room_tscn", type=Path)
     rqa.add_argument("--max-views", type=int, default=3)
     rqa.add_argument("--parts", nargs="+", metavar="NAME")
     rqa.set_defaults(run=render_qa_cmd)
 
-    build = commands.add_parser("build-room", help="One-command resumable capture/video -> editable upgraded Godot room")
+    build = commands.add_parser("build", aliases=("build-room",),
+                                help="One-command resumable capture/video -> editable upgraded Godot scene")
     build.add_argument("input_path", type=Path, help="Raw RGB-D capture directory or handheld video (.mov/.mp4)")
     build.add_argument("output_dir", type=Path)
     build.add_argument("--planner", choices=("heuristic", "vlm"), default="heuristic")
@@ -751,9 +772,9 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     _load_dotenv()
-    if args.command == "export-room" and args.texture_size < 64:
+    if args.command in ("export", "export-room") and args.texture_size < 64:
         room.error("--texture-size must be at least 64")
-    if args.command == "assetize-room":
+    if args.command in ("assetize", "assetize-room"):
         if args.max_rounds < 1:
             assetize.error("--max-rounds must be at least 1")
         if args.rebake_size < 64:

@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import threading
 from typing import Protocol
 
 import cv2
@@ -17,7 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from playlatch.core.capture import CaptureSource, ViewObservation, backproject
-from playlatch.core.room_transfer import _sample_observing_views
+from playlatch.core.scene_transfer import _sample_observing_views
 from playlatch.core.visibility import depth_buffer
 
 
@@ -137,6 +138,8 @@ class DepthRegionBackend:
             allowed &= heights > (support_h + 0.03)
         if box_xyxy is not None:
             x0, y0, x1, y1 = [int(round(v)) for v in box_xyxy]
+            x0, x1 = min(x0, x1), max(x0, x1)
+            y0, y1 = min(y0, y1), max(y0, y1)
             in_box = np.zeros((h, w), bool)
             in_box[max(0, y0):min(h, y1 + 1), max(0, x0):min(w, x1 + 1)] = True
             allowed &= in_box
@@ -243,6 +246,7 @@ class DepthRegionBackend:
 
 
 _SAM2_PREDICTOR_CACHE: dict[tuple[str, str], object] = {}
+_SAM2_LOCK = threading.RLock()
 
 
 class SAM2Backend:
@@ -283,18 +287,18 @@ class SAM2Backend:
                 dev = "cpu"
         self.device = dev
         cache_key = (self.model_id, dev)
-        cached = _SAM2_PREDICTOR_CACHE.get(cache_key)
-        if cached is not None:
-            self._predictor = cached
+        with _SAM2_LOCK:
+            cached = _SAM2_PREDICTOR_CACHE.get(cache_key)
+            if cached is not None:
+                self._predictor = cached
+                return self._predictor
+            self._predictor = SAM2ImagePredictor.from_pretrained(self.model_id, device=dev)
+            _SAM2_PREDICTOR_CACHE[cache_key] = self._predictor
             return self._predictor
-        self._predictor = SAM2ImagePredictor.from_pretrained(self.model_id, device=dev)
-        _SAM2_PREDICTOR_CACHE[cache_key] = self._predictor
-        return self._predictor
 
     def segment_view(self, view: ViewObservation, *, point_xy=None, neg_points_xy=(),
                      box_xyxy=None) -> np.ndarray:
         predictor = self._load()
-        predictor.set_image(np.ascontiguousarray(view.rgb))
         pts, labels = [], []
         if point_xy is not None:
             pts.append([float(point_xy[0]), float(point_xy[1])])
@@ -308,7 +312,9 @@ class SAM2Backend:
             kwargs["point_labels"] = np.asarray(labels, dtype=np.int32)
         if box_xyxy is not None:
             kwargs["box"] = np.asarray(box_xyxy, dtype=np.float32)
-        masks, scores, _ = predictor.predict(**kwargs)
+        with _SAM2_LOCK:
+            predictor.set_image(np.ascontiguousarray(view.rgb))
+            masks, scores, _ = predictor.predict(**kwargs)
         best = int(np.argmax(scores))
         return _largest_component_containing(masks[best] > 0.0, point_xy)
 
@@ -386,7 +392,7 @@ def _mask_to_polygon(mask: np.ndarray, *, epsilon_frac: float = 0.008, max_verti
     while len(approx) > max_vertices:
         eps *= 1.35
         approx = cv2.approxPolyDP(contour, eps, True).reshape(-1, 2)
-    if len(approx) < 3:
+    if len(approx) < 3 or cv2.contourArea(approx.astype(np.float32)) < 1.0:
         approx = cv2.convexHull(contour).reshape(-1, 2)
     return [[int(x), int(y)] for x, y in approx]
 
@@ -516,16 +522,23 @@ def auto_select_from_arrays(
     seed_pts_3d = seed_pts_3d[keep_3d]
     center_3d = seed_pts_3d.mean(axis=0)
 
-    # Sample angularly diverse observing fit frames around center_3d (oversample before fit_set
-    # filtering so held-out review frames don't starve multi-view voting or multi-view cutouts).
-    fit_set = set(fit_stamps.tolist())
-    raw_pairs = _sample_observing_views(source, fit_stamp, center_3d, max_views=max(max_views * 2, 12))
-    obs_pairs = [(t, vw) for t, vw in raw_pairs if t in fit_set][:max_views]
+    # Sample angularly diverse observing fit frames around center_3d directly from fit_stamps
+    # so high-frame-rate captures don't discard candidates after sampling.
+    obs_pairs = _sample_observing_views(
+        source, fit_stamp, center_3d, max_views=max_views, allowed_stamps=fit_stamps
+    )
     if not any(abs(t - fit_stamp) < 1e-6 for t, _ in obs_pairs):
         obs_pairs.insert(0, (fit_stamp, seed_view))
+    obs_pairs = obs_pairs[:max_views]
     seed_idx = next(i for i, (t, _) in enumerate(obs_pairs) if abs(t - fit_stamp) < 1e-6)
     obs_views = [vw for _, vw in obs_pairs]
-    view_masks = seg_backend.propagate_views(obs_views, seed_idx, seed_mask, seed_points_3d=seed_pts_3d)
+    try:
+        view_masks = seg_backend.propagate_views(obs_views, seed_idx, seed_mask, seed_points_3d=seed_pts_3d)
+    except RuntimeError:
+        if backend != "auto":
+            raise
+        seg_backend = DepthRegionBackend(source.capture_to_gltf)
+        view_masks = seg_backend.propagate_views(obs_views, seed_idx, seed_mask, seed_points_3d=seed_pts_3d)
 
     # Multi-view 3D triangle voting on the frozen mesh.
     n_faces = len(faces)
@@ -583,11 +596,21 @@ def auto_select_from_arrays(
     else:
         selection = dict(capture=cap_id, parts=[part_entry], patches=[])
 
-    # Choose the best unoccluded primary view plus up to 3 angularly-diverse sibling views for
-    # multi-image-to-3D cloud generation (e.g. Meshy multi-image-to-3d).
+    # Choose the best unclipped primary view plus up to 3 angularly-diverse unclipped sibling views
+    # for multi-image-to-3D cloud generation (e.g. Meshy multi-image-to-3d).
+    def _border_clips(m: np.ndarray) -> int:
+        if not m.any():
+            return 4
+        ys, xs = np.nonzero(m)
+        h_m, w_m = m.shape[:2]
+        return int(xs.min() <= 3) + int(xs.max() >= w_m - 4) + int(ys.min() <= 3) + int(ys.max() >= h_m - 4)
+
     mask_areas = [int(m.sum()) for m in view_masks]
-    best_i = max(range(len(obs_views)), key=lambda i: mask_areas[i])
+    clips = [_border_clips(m) for m in view_masks]
+    cutout_scores = [float(mask_areas[i]) * (0.30 ** clips[i]) for i in range(len(obs_views))]
+    best_i = max(range(len(obs_views)), key=lambda i: cutout_scores[i])
     best_area = max(mask_areas[best_i], 1)
+    has_unclipped = any(c == 0 and mask_areas[i] >= 400 for i, c in enumerate(clips))
 
     def _view_dir(vw: ViewObservation) -> np.ndarray:
         rot = vw.world_to_cam[:3, :3]
@@ -601,7 +624,9 @@ def auto_select_from_arrays(
     selected_cutout_ids = [best_i]
     eligible = [
         i for i in range(len(obs_views))
-        if i != best_i and mask_areas[i] >= max(400, int(0.30 * best_area))
+        if i != best_i
+        and mask_areas[i] >= max(400, int(0.30 * best_area))
+        and (not has_unclipped or clips[i] == 0)
     ]
     while len(selected_cutout_ids) < 4 and eligible:
         # Greedy farthest-viewpoint selection maximizing minimum viewing angle separation.
@@ -707,10 +732,11 @@ def auto_select_part(
         faces = np.asarray(mesh_data["faces"], dtype=int)
     with np.load(frozen / "prediction.npz") as pred_data:
         fit_stamps = np.asarray(pred_data["fit_stamps"], dtype=float)
+    default_cap = getattr(source, "capture_id", None) or frozen.resolve().parent.name or "capture"
     return auto_select_from_arrays(
         vertices, faces, fit_stamps, source, name, seed_stamp,
         point_xy=point_xy, neg_points_xy=neg_points_xy, box_xyxy=box_xyxy,
         backend=backend, model_id=model_id, max_views=max_views, min_vote_ratio=min_vote_ratio,
-        output_dir=output_dir, capture_id=capture_id or frozen.parent.name,
+        output_dir=output_dir, capture_id=capture_id or default_cap,
         existing_selection=existing_selection,
     )

@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import room_export
+from . import scene_export
 from .capture import CaptureSource, ViewObservation
 
 
@@ -118,15 +118,15 @@ def wand_outline(view: ViewObservation, x: int, y: int, *, mode="object", depth_
     outline = cv2.approxPolyDP(contour, 0.006 * cv2.arcLength(contour, True), True)
     if cv2.contourArea(outline) == 0 or cv2.pointPolygonTest(outline, (x, y), False) < 0:
         outline = contour
-    outline = room_export.polygon(outline.reshape(-1, 2))
+    outline = scene_export.polygon(outline.reshape(-1, 2))
     return dict(outline=outline.tolist(), pixels=int(mask.sum()), mode=mode)
 
 
 def _patch_preview(source, allowed, mark):
-    vertices, faces, colors = room_export.fit_patch(source, allowed, mark)
+    vertices, faces, colors = scene_export.fit_patch(source, allowed, mark)
     samples = 0
     for index, stamp in enumerate(mark["fit_stamps"]):
-        pose, k, rgb, z = room_export.fit_frame(source, stamp, allowed)
+        pose, k, rgb, z = scene_export.fit_frame(source, stamp, allowed)
         region = np.zeros(z.shape, "u1")
         if "boxes_xyxy" in mark:
             x0, y0, x1, y1 = mark["boxes_xyxy"][index]
@@ -153,7 +153,7 @@ def _patch_preview(source, allowed, mark):
             cv2.polylines(image, [outline], True, (255, 198, 40), 1)
 
     # room_overlay reads only positions and faces when depth-testing patches.
-    patch = room_export.MeshPart(mark["name"], vertices, faces, None, colors, visual_only=mark["visual_only"])
+    patch = scene_export.MeshPart(mark["name"], vertices, faces, None, colors, visual_only=mark["visual_only"])
     result = dict(name=patch.name, fit_stamps=mark["fit_stamps"], faces=len(faces),
                   vertices=len(np.unique(faces)), valid_depth_samples=int(samples),
                   png_base64=_encoded(Image.fromarray(image)))
@@ -183,7 +183,7 @@ class SelectionSession:
 
     def _normalize(self, config):
         try:
-            marks = room_export.normalize_selection(config)
+            marks = scene_export.normalize_selection(config)
         except (TypeError, OverflowError) as exc:
             raise ValueError(f"Invalid selection value: {exc}") from exc
         if marks["capture"] != self.capture_id:
@@ -239,7 +239,7 @@ class SelectionSession:
         return frames
 
     def frame_png(self, stamp, *, depth_hint=False):
-        _, _, rgb, depth = room_export.fit_frame(self.source, stamp, self.allowed)
+        _, _, rgb, depth = scene_export.fit_frame(self.source, stamp, self.allowed)
         if depth_hint:
             rgb = rgb.copy()
             rgb[~(depth > 0)] = (236, 76, 152)
@@ -257,14 +257,15 @@ class SelectionSession:
             for coord, size in ((x, w), (y, h)):
                 if isinstance(coord, bool) or not isinstance(coord, (int, np.integer)) or not 0 <= coord < size:
                     raise ValueError("Expected integer pixel coordinates inside the fit frame")
-            part_name = (name or "Part").strip() or "Part"
+            part_name = (name.strip() if isinstance(name, str) else "") or "Part"
             safe_name = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in part_name)
             cutout_dir = self.output_path.parent / "cutouts"
-            res = auto_select_from_arrays(
-                self.mesh["vertices"], self.mesh["faces"], self.stamps, self.source,
-                safe_name, float(stamp), point_xy=(int(x), int(y)),
-                backend="auto", output_dir=cutout_dir, capture_id=self.capture_id,
-            )
+            with self._save_lock:
+                res = auto_select_from_arrays(
+                    self.mesh["vertices"], self.mesh["faces"], self.stamps, self.source,
+                    safe_name, float(stamp), point_xy=(int(x), int(y)),
+                    backend="auto", output_dir=cutout_dir, capture_id=self.capture_id,
+                )
             return dict(
                 outline=res.part["outline"],
                 pixels=res.stats["voted_seed_px"],
@@ -279,12 +280,12 @@ class SelectionSession:
     def preview_selection(self, config):
         marks = self._normalize(config)
         for mark in marks["parts"]:
-            _, _, _, depth = room_export.fit_frame(self.source, mark["fit_stamp"], self.allowed)
-            mask = room_export.selection_mask(depth.shape, mark)
+            _, _, _, depth = scene_export.fit_frame(self.source, mark["fit_stamp"], self.allowed)
+            mask = scene_export.selection_mask(depth.shape, mark)
             if not np.any(mask & (depth > 0)):
                 raise ValueError(f"{mark['name']}: no valid depth in the outlined area after exclusions")
         # split_parts calls selected_faces on the full mesh before removing earlier assignments.
-        parts, _ = room_export.split_parts(self.mesh, self.source, self.allowed, marks["parts"])
+        parts, _ = scene_export.split_parts(self.mesh, self.source, self.allowed, marks["parts"])
         result = dict(parts=[], patches=[])
         for mark in marks["patches"]:
             patch, info = _patch_preview(self.source, self.allowed, mark)
@@ -295,15 +296,15 @@ class SelectionSession:
 
         def summarize(rgb, mark, mask, visible, face_count):
             inside = np.count_nonzero(mask & visible)
-            bounds = room_export.part_bounds(by_name[mark["name"]], self.source.capture_to_gltf)
-            image = room_export.overlay_row(rgb, mark, mask, visible, face_count)
+            bounds = scene_export.part_bounds(by_name[mark["name"]], self.source.capture_to_gltf)
+            image = scene_export.overlay_row(rgb, mark, mask, visible, face_count)
             return dict(name=mark["name"], fit_stamp=mark["fit_stamp"], faces=face_count,
                         bounds=dict(min=bounds["min"], max=bounds["max"], span=bounds["size_m"]),
                         coverage=inside / np.count_nonzero(mask),
                         containment=inside / np.count_nonzero(visible) if visible.any() else None,
                         png_base64=_encoded(image))
 
-        result["parts"] = room_export.room_overlay(parts, marks["parts"], self.source, self.allowed, draw_row=summarize)
+        result["parts"] = scene_export.room_overlay(parts, marks["parts"], self.source, self.allowed, draw_row=summarize)
         return result
 
     def save_selection(self, config):

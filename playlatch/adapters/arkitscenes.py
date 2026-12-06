@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import cv2
 import numpy as np
 
-from playlatch.core import room_export, room_transfer, room_upgrade
+from playlatch.core import scene_export, scene_transfer, scene_upgrade
 from playlatch.core.capture import ViewObservation
 
 
@@ -170,7 +170,7 @@ def freeze(folder, output, *, complete_holes=False, complete_planes=False, smoot
         source = ARKitScenesSource(reader)
         views = [source.observation(t) for t in fit["stamp"]]
     raw_hashes = {p.name: digest(p) for p in sorted(folder.iterdir()) if p.suffix in (".zip", ".traj")}
-    extra = dict(complete_planes=True) if complete_planes else {}
+    extra = dict(complete_planes=complete_planes) if complete_planes else {}
     return freeze_route(views, route, interval, output, raw_hashes,
                         complete_holes=complete_holes, smooth_iters=smooth_iters, **extra)
 
@@ -271,7 +271,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
     lock = verify_lock(frozen, raw_dir)
     mesh, route = _room_inputs(frozen)
     with CaptureReader(raw_dir) as raw:
-        result = room_export.export(
+        result = scene_export.export(
             mesh, route, ARKitScenesSource(raw), marks, output, template=TEMPLATE, repair=repair,
             overlay=overlay, room_prefix=ROOM_PREFIX, command=command, seed_material=_seed_material,
             textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
@@ -292,14 +292,14 @@ def match_room_glb(v2_glb, selection_path, raw_dir, edits=None, *, v1_glb=None):
     selection["parts"] = selection_parts(selection)
     with CaptureReader(Path(raw_dir)) as reader:
         source = ARKitScenesSource(reader, filter_confidence=False)
-        return room_transfer.match_room(v2_glb, selection, source, edits, v1_glb=v1_glb)
+        return scene_transfer.match_room(v2_glb, selection, source, edits, v1_glb=v1_glb)
 
 
 def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_blocked=False,
                 repair_store_path=None):
     marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
     with CaptureReader(Path(raw_dir)) as reader:
-        return room_export.revise_room(
+        return scene_export.revise_room(
             room_dir, v2_glb, marks, ARKitScenesSource(reader, filter_confidence=False), edits,
             allow_blocked=allow_blocked, repair_store_path=repair_store_path,
             template=TEMPLATE, room_prefix=ROOM_PREFIX,
@@ -311,7 +311,7 @@ def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None
                  extra_candidates=None, overlay=None, diagnose_dir=None):
     marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
     with CaptureReader(Path(raw_dir)) as reader:
-        return room_upgrade.upgrade_room(
+        return scene_upgrade.upgrade_room(
             v1_glb, marks, ARKitScenesSource(reader, filter_confidence=False), output_glb,
             part_names=part_names, heal_floor=heal_floor, heal_shadows=heal_shadows,
             max_part_texture=max_part_texture, match_scene_lighting=match_scene_lighting,
@@ -322,7 +322,7 @@ def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None
 def brief_part(v1_glb, selection_path, raw_dir, output_dir, *, part_names=None):
     marks = normalize_legacy_selection(json.loads(Path(selection_path).read_text()))
     with CaptureReader(Path(raw_dir)) as reader:
-        return room_upgrade.build_part_brief(
+        return scene_upgrade.build_part_brief(
             v1_glb, marks, ARKitScenesSource(reader, filter_confidence=False), output_dir,
             part_names=part_names,
         )

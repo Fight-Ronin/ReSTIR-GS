@@ -26,16 +26,18 @@ class CliTests(unittest.TestCase):
         (self.raw / "lowres_wide.zip").touch()
 
     def test_help_without_site_packages(self):
-        commands = ["doctor", "smoke", "freeze", "score", "pick-room", "export-room", "open-room",
-                    "check-room", "transfer-room", "revise-room"]
-        for args in [[], *([name] for name in commands)]:
+        commands = ["doctor", "smoke", "freeze", "score", "pick", "export", "open",
+                    "check", "transfer", "revise", "upgrade", "assetize", "audit", "plan", "build"]
+        aliases = ["pick-room", "export-room", "open-room", "check-room", "transfer-room", "revise-room"]
+        for args in [[], *([name] for name in commands), *([name] for name in aliases)]:
             with self.subTest(args=args):
                 run = subprocess.run(
                     [sys.executable, "-E", "-B", "-S", "-m", "playlatch", *args, "--help"],
                     cwd=ROOT, capture_output=True, text=True,
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
-                for name in args or commands:
+                expected = [args[0].removesuffix("-room")] if args else commands
+                for name in expected:
                     self.assertIn(name, run.stdout)
 
     def test_doctor_json_and_human_output(self):
@@ -409,3 +411,54 @@ class CliTests(unittest.TestCase):
                 main(["smoke", "--python", "cli python", "--godot", "cli godot"])
                 expected = dict(os.environ, PYTHON="cli python", GODOT="cli godot")
                 run.assert_called_with(["bash", script], env=expected)
+
+    def test_generic_scene_modules_and_bare_verb_cli_aliases(self):
+        from playlatch.core import (
+            room_export, room_package, room_transfer, room_upgrade,
+            scene_export, scene_package, scene_transfer, scene_upgrade,
+        )
+        from playlatch.frontends import (
+            assetize, build_room, build_scene, room_audit, room_plan, scene_audit, scene_plan,
+        )
+
+        # Canonical scene_* modules and legacy room_* shims must be the exact same module objects.
+        for canonical, legacy in (
+            (scene_export, room_export),
+            (scene_package, room_package),
+            (scene_transfer, room_transfer),
+            (scene_upgrade, room_upgrade),
+            (scene_audit, room_audit),
+            (scene_plan, room_plan),
+            (build_scene, build_room),
+        ):
+            self.assertIs(canonical, legacy)
+        self.assertIs(scene_package.publish_scene, scene_package.publish_room)
+        self.assertIs(scene_export.revise_scene, scene_export.revise_room)
+        self.assertIs(scene_transfer.match_scene, scene_transfer.match_room)
+        self.assertIs(scene_upgrade.upgrade_scene, scene_upgrade.upgrade_room)
+        self.assertIs(assetize.assetize_scene, assetize.assetize_room)
+        self.assertIs(scene_audit.audit_scene, scene_audit.audit_room)
+        self.assertIs(scene_plan.plan_scene, scene_plan.plan_room)
+        self.assertIs(build_scene.build_scene, build_scene.build_room)
+
+        # Bare-verb subcommands and --scene-height-m must route identically to legacy *-room aliases.
+        export_fn = self.enterContext(patch("playlatch.adapters.arkitscenes.export", autospec=True))
+        export_fn.return_value = {"glb": "room-abc.glb"}
+        with redirect_stdout(StringIO()):
+            main(["export", "frozen", str(self.raw), "scene_out", "--pbr-maps"])
+        export_fn.assert_called_once()
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as bad_size:
+            main(["export", "frozen", str(self.raw), "scene_out", "--texture-size", "32"])
+        self.assertEqual(bad_size.exception.code, 2)
+
+        revise_fn = self.enterContext(patch("playlatch.adapters.arkitscenes.revise_room", autospec=True))
+        revise_fn.return_value = {"published": True}
+        with redirect_stdout(StringIO()):
+            self.assertEqual(main(["revise", "scene_out", "v2.glb", "marks.json", str(self.raw)]), 0)
+        revise_fn.assert_called_once()
+
+        ingest_fn = self.enterContext(patch("playlatch.adapters.video_ingest.ingest_video", autospec=True))
+        ingest_fn.return_value = {"frames_registered": 12}
+        with redirect_stdout(StringIO()):
+            main(["ingest-video", "clip.mp4", "cap_out", "--scene-height-m", "3.1"])
+        self.assertEqual(ingest_fn.call_args.kwargs["room_height_m"], 3.1)

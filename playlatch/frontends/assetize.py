@@ -6,15 +6,17 @@ import shutil
 from tempfile import mkdtemp, NamedTemporaryFile
 from time import perf_counter
 
-from playlatch.core import glb, room_export, room_upgrade
+from playlatch.core import glb, scene_export, scene_upgrade
 from playlatch.core.texture_bake import rebake_glb_parts
 from playlatch.frontends.candidate_providers import collect_candidates
+
+_REAL_UPGRADE_SCENE = scene_upgrade.upgrade_scene
 
 
 def _reference_glb(room):
     generated = (room / "generated").resolve()
     layout = (generated / "layout.tscn").read_text()
-    name = room_export._layout_string(layout, "metadata/playlatch_reference")
+    name = scene_export._layout_string(layout, "metadata/playlatch_reference")
     if not name:
         for line in layout.splitlines():
             if line.lstrip().startswith("[ext_resource "):
@@ -91,7 +93,7 @@ def assetize_room(
     if output == v1 or (installed_model and output.exists()):
         raise ValueError(f"Output would replace a source or installed room asset: {output}")
     providers = tuple(providers)
-    summary = room_upgrade.build_part_brief(v1, selection, source, work / "briefs", part_names=part_names)
+    summary = scene_upgrade.build_part_brief(v1, selection, source, work / "briefs", part_names=part_names)
     briefs = {p["name"]: Path(p["brief_path"]) for p in summary["parts"]}
     cutouts = {}
     for name in briefs:
@@ -130,7 +132,7 @@ def assetize_room(
             upgrade_kwargs["max_part_texture"] = max_part_texture
         if match_scene_lighting:
             upgrade_kwargs["match_scene_lighting"] = True
-        result = room_upgrade.upgrade_room(v1, selection, source, step / "v2.glb", **upgrade_kwargs)
+        result = scene_upgrade.upgrade_room(v1, selection, source, step / "v2.glb", **upgrade_kwargs)
         next_feedback = {}
         for part in result["parts"]:
             name = part["name"]
@@ -165,14 +167,19 @@ def assetize_room(
         assembled = Path(final["v2_glb"])
     else:
         winners = {name: [path] for name, (_, path) in best.items()}
-        final_kwargs = dict(part_names=list(briefs), heal_floor=heal_floor, extra_candidates=winners or None)
+        final_kwargs = dict(
+            part_names=list(briefs), heal_floor=heal_floor,
+            extra_candidates=winners or None,
+        )
+        if winners and scene_upgrade.upgrade_room is _REAL_UPGRADE_SCENE:
+            final_kwargs["prefer_external_parts"] = set(winners)
         if heal_shadows:
             final_kwargs["heal_shadows"] = True
         if max_part_texture is not None:
             final_kwargs["max_part_texture"] = max_part_texture
         if match_scene_lighting:
             final_kwargs["match_scene_lighting"] = True
-        final = room_upgrade.upgrade_room(v1, selection, source, assembled, **final_kwargs)
+        final = scene_upgrade.upgrade_room(v1, selection, source, assembled, **final_kwargs)
     upgraded = final["upgraded_parts"]
     rebaked = []
     if rebake_uv != "never":
@@ -197,8 +204,11 @@ def assetize_room(
                   rebaked_parts=rebaked, healed_floor_faces=final["healed_floor_faces"], published=False,
                   rounds=rounds, final_parts=final["parts"])
     if publish:
-        revision = room_export.revise_room(room, output, selection, source_revise or source, allow_blocked=allow_blocked,
-                                           template=template, room_prefix=room_prefix)
+        revision = scene_export.revise_scene(room, output, selection, source_revise or source, allow_blocked=allow_blocked,
+                                             template=template, room_prefix=room_prefix)
         report.update(published=revision["published"], revision=revision)
     report["elapsed_s"] = round(perf_counter() - started, 3)
     return report
+
+
+assetize_scene = assetize_room

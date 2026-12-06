@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
-from playlatch.core import reconstruct, room_export, room_transfer, room_upgrade
+from playlatch.core import reconstruct, scene_export, scene_transfer, scene_upgrade
 from playlatch.core.capture import ViewObservation
 from playlatch.core.glb import digest
 from . import TUM_INDICES, _archive_root, _archives, _tum_archive
@@ -243,7 +243,7 @@ def freeze(folder, output, *, max_seconds=None, complete_holes=False, complete_p
     with TUMSource(folder) as source:
         interval, fit, route = sample_trajectory(source, max_seconds=max_seconds)
         views = [source.observation(t) for t in fit]
-        extra = dict(complete_planes=True) if complete_planes else {}
+        extra = dict(complete_planes=complete_planes) if complete_planes else {}
         return reconstruct.freeze_route(views, route, interval, output, source.raw_hashes(),
                                         complete_holes=complete_holes, smooth_iters=smooth_iters, **extra)
 
@@ -313,8 +313,9 @@ def pick(frozen, raw_dir, output_selection, *, capture_id=None, host="127.0.0.1"
         mesh, route = _room_inputs(frozen)
         score_path = frozen / "score.json"
         scores = json.loads(score_path.read_text()) if score_path.is_file() else None
+        initial = json.loads(output_selection.read_text()) if output_selection.is_file() else None
         session = SelectionSession(mesh, route, source, capture_id or source.capture_id, output_selection,
-                                   score=scores, freeze=lock)
+                                   initial_selection=initial, score=scores, freeze=lock)
         command = _export_command(frozen, raw_dir, output_selection.parent / "room", output_selection, True)
         server = PickerServer((host, port), session, shlex.join(command))
         server.resources.enter_context(inputs.pop_all())
@@ -343,7 +344,7 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
                                   textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
                                   exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
                                   uv_packer=uv_packer)
-        result = room_export.export(mesh, route, source, marks, output, template=TEMPLATE, room_prefix=ROOM_PREFIX,
+        result = scene_export.export(mesh, route, source, marks, output, template=TEMPLATE, room_prefix=ROOM_PREFIX,
                                     textured=textured, texture_size=texture_size, pbr_maps=pbr_maps,
                                     exposure_align=exposure_align, inpaint_unbaked=inpaint_unbaked,
                                     uv_packer=uv_packer,
@@ -353,13 +354,13 @@ def export(frozen, raw_dir, output, *, repair=False, selection=None, overlay=Non
 
 def match_room_glb(v2_glb, selection_path, raw_dir, edits=None, *, v1_glb=None):
     with TUMSource(raw_dir) as source:
-        return room_transfer.match_room(v2_glb, selection_path, source, edits, v1_glb=v1_glb)
+        return scene_transfer.match_room(v2_glb, selection_path, source, edits, v1_glb=v1_glb)
 
 
 def revise_room(room_dir, v2_glb, selection_path, raw_dir, edits=None, *, allow_blocked=False,
                 repair_store_path=None):
     with TUMSource(raw_dir) as source:
-        return room_export.revise_room(room_dir, v2_glb, selection_path, source, edits,
+        return scene_export.revise_room(room_dir, v2_glb, selection_path, source, edits,
                                        template=TEMPLATE, room_prefix=ROOM_PREFIX, allow_blocked=allow_blocked,
                                        repair_store_path=repair_store_path)
 
@@ -368,7 +369,7 @@ def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None
                  heal_shadows=False, max_part_texture=None, match_scene_lighting=False,
                  extra_candidates=None, overlay=None, diagnose_dir=None):
     with TUMSource(raw_dir) as source:
-        return room_upgrade.upgrade_room(v1_glb, selection_path, source, output_glb,
+        return scene_upgrade.upgrade_room(v1_glb, selection_path, source, output_glb,
                                          part_names=part_names, heal_floor=heal_floor,
                                          heal_shadows=heal_shadows,
                                          max_part_texture=max_part_texture,
@@ -379,4 +380,4 @@ def upgrade_room(v1_glb, selection_path, raw_dir, output_glb, *, part_names=None
 
 def brief_part(v1_glb, selection_path, raw_dir, output_dir, *, part_names=None):
     with TUMSource(raw_dir) as source:
-        return room_upgrade.build_part_brief(v1_glb, selection_path, source, output_dir, part_names=part_names)
+        return scene_upgrade.build_part_brief(v1_glb, selection_path, source, output_dir, part_names=part_names)

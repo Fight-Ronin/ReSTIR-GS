@@ -250,3 +250,22 @@ class RoomSelectionTests(unittest.TestCase):
         self.assertIn("`Left`", readme.read_text())
         self.assertNotIn("tabletop.tres", readme.read_text())
         self.assertNotIn("DiningTabletop", readme.read_text())
+
+    def test_selected_faces_keeps_strict_5cm_for_lidar_and_relaxes_for_monocular_depth(self):
+        frame = room.fit_frame(self.source, 1, {1, 2})
+        mark = dict(self.left, normal_filter=None)
+        room.normalize_part(mark)
+        # Case 1: crisp LiDAR-like frame (z=1.00m matches face 0 at 1.00m, while a 7cm-offset
+        # background face at 1.07m must be rejected under strict 5cm tolerance).
+        shifted = self.mesh["vertices"].copy()
+        shifted[3:6, 0] = 1.07  # Face 1 sits 7cm behind observed depth 1.00m
+        wide_mark = dict(self.both, outline=rectangle(0, 31), normal_filter=None)
+        room.normalize_part(wide_mark)
+        sel = room.selected_faces(dict(self.mesh, vertices=shifted), frame, wide_mark)
+        np.testing.assert_array_equal(sel, [True, False, False])
+
+        # Case 2: noisy monocular depth (all in-mask pixels offset by 7cm from fused mesh)
+        # triggers the adaptive max(0.08, 0.03*z) fallback instead of dropping all faces.
+        noisy_frame = (frame[0], frame[1], frame[2], np.full_like(frame[3], 1.07))
+        sel_mono = room.selected_faces(self.mesh, noisy_frame, mark)
+        np.testing.assert_array_equal(sel_mono, [True, False, False])
