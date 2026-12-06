@@ -805,6 +805,24 @@ class RoomUpgradeTests(unittest.TestCase):
         self.assertIsNotNone(est)
         self.assertAlmostEqual(est, -1.48, places=2)
 
+    def test_estimate_local_floor_preserves_solid_tabletop_support_above_floor(self):
+        # A 0.8m x 0.8m (0.64 m^2 >= 0.25 m^2) coffee tabletop at z=-1.18 above a wider floor at z=-1.48.
+        # A small object resting at z_low=-1.18 must remain grounded on the tabletop, not drop to the floor.
+        floor_quad = np.array([
+            [[-1.5, -1.5, -1.48], [1.5, -1.5, -1.48], [1.5, 1.5, -1.48]],
+            [[-1.5, -1.5, -1.48], [1.5, 1.5, -1.48], [-1.5, 1.5, -1.48]],
+        ], dtype=float)
+        table_quad = np.array([
+            [[-0.4, -0.4, -1.18], [0.4, -0.4, -1.18], [0.4, 0.4, -1.18]],
+            [[-0.4, -0.4, -1.18], [0.4, 0.4, -1.18], [-0.4, 0.4, -1.18]],
+        ], dtype=float)
+        shell_local = np.vstack((floor_quad, table_quad)).reshape(-1, 3)
+        est = room_upgrade._estimate_local_floor(
+            shell_local, np.array([0.0, 0.0]), 0.30, z_low=-1.18, allow_contact=True
+        )
+        self.assertIsNotNone(est)
+        self.assertAlmostEqual(est, -1.18, places=2)
+
 
 class CapturedPbrUpgradeTests(unittest.TestCase):
     def test_textured_revision_in_godot(self):

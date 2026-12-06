@@ -4,6 +4,7 @@ __pycache__/
 .mypy_cache/
 
 outputs/
+.env
 
 # Local source/downloaded datasets live here; keep only the directory guide tracked.
 data/*

@@ -448,6 +448,36 @@ class Phase2FrontendTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "TRIPO_API_KEY"):
                 p_missing.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "no_key")
 
+        # SSRF / non-HTTP(S) URL guard: remote provider returning file:// must be rejected!
+        def fake_evil_meshy(req, timeout=None):
+            if req.full_url.endswith("/image-to-3d"):
+                return _Resp(json.dumps({"result": "evil-1"}).encode())
+            return _Resp(json.dumps({
+                "id": "evil-1", "status": "SUCCEEDED",
+                "output": {"model_urls": {"glb": "file:///etc/passwd"}},
+            }).encode())
+
+        with patch("urllib.request.urlopen", side_effect=fake_evil_meshy):
+            with self.assertRaisesRegex(ValueError, "non-HTTP"):
+                build_cloud_provider("meshy", api_key="k", sleep_fn=lambda _: None).generate(
+                    "Armchair", brief, cutout_png=cutout, output_dir=self.work / "evil_out"
+                )
+
+        # Tripo non-zero API code in HTTP 200 JSON must raise a clear RuntimeError
+        with patch("urllib.request.urlopen", return_value=_Resp(json.dumps({"code": 2004, "message": "low balance"}).encode())):
+            with self.assertRaisesRegex(RuntimeError, "code=2004"):
+                TripoImageTo3DProvider(api_key="k", sleep_fn=lambda _: None).generate(
+                    "Armchair", brief, cutout_png=cutout, output_dir=self.work / "tripo_err"
+                )
+
+        # Fal Rodin model sends input_image_urls list
+        fal_calls.clear()
+        fal_poll_n["n"] = 1
+        with patch("urllib.request.urlopen", side_effect=fake_fal):
+            p_rodin = build_cloud_provider("fal", api_key="fal-secret", model="fal-ai/hyper3d/rodin", sleep_fn=lambda _: None)
+            p_rodin.generate("Armchair", brief, cutout_png=cutout, output_dir=self.work / "fal_rodin")
+        self.assertIsInstance(fal_calls[0][3].get("input_image_urls"), list)
+
     def test_cli_assetize_room_wires_cloud_provider_and_heal_shadows(self):
         room = self.work / "room"
         room.mkdir()

@@ -324,7 +324,13 @@ def _estimate_local_floor(shell_local, center_xy, lateral_span, z_low, *, allow_
         if band.any():
             bz = tri_center[band, 2]
             ba = areas[band]
-            # Find the height with maximum horizontal surface area within +-0.035m.
+            # If a substantial horizontal supporting plane (>= 0.25 m^2, e.g. a real floor or
+            # tabletop) already exists right at z_low, prefer it so small objects on low tables
+            # do not snap down to the floor below. Otherwise pick the largest-area plane in band
+            # so tiny leftover furniture-rim fragments cannot override the surrounding floor.
+            at_z_low = np.abs(bz - z_low) <= 0.05
+            if at_z_low.any() and float(ba[at_z_low].sum()) >= 0.25:
+                return float(np.median(bz[at_z_low]))
             best_z, best_area = float(bz[0]), -1.0
             for zc in np.unique(np.round(bz, 2)):
                 in_plane = np.abs(bz - zc) <= 0.035
@@ -856,7 +862,10 @@ def _heal_footprint_shadows(out_doc, out_binary, shell_node, floor_standing_tris
     fn_cap = np.cross(tris_cap[:, 1] - tris_cap[:, 0], tris_cap[:, 2] - tris_cap[:, 0])
     fn_cap /= np.maximum(np.linalg.norm(fn_cap, axis=1, keepdims=True), 1e-20)
     is_horiz = np.abs(fn_cap @ basis[2]) >= 0.80
-    uv_px = np.rint(np.stack((uv_all[faces, 0] * (w - 1), uv_all[faces, 1] * (h - 1)), axis=-1)).astype(np.int32)
+    uv_px = np.stack((
+        np.clip(np.rint(uv_all[faces, 0] * (w - 1)), 0, w - 1),
+        np.clip(np.rint(uv_all[faces, 1] * (h - 1)), 0, h - 1),
+    ), axis=-1).astype(np.int32)
 
     lin = srgb_to_linear(atlas).astype(np.float32)
     lum = 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
@@ -890,20 +899,54 @@ def _heal_footprint_shadows(out_doc, out_binary, shell_node, floor_standing_tris
         rf_bool = (rf_mask > 0) & ~sh_bool
         if int(sh_bool.sum()) < 20 or int(rf_bool.sum()) < 40:
             continue
-        ref_rgb = np.median(lin[rf_bool], axis=0)
-        y_ref = float(0.2126 * ref_rgb[0] + 0.7152 * ref_rgb[1] + 0.0722 * ref_rgb[2])
-        if y_ref <= 0.03:
-            continue
-        y_low = cv2.GaussianBlur(lum, (0, 0), sigmaX=sigma_low)
-        darker = sh_bool & (y_low < 0.94 * y_ref)
+        # Normalized convolution restricted to floor charts so dark adjacent charts/gutters
+        # never bleed into y_low near UV seams.
+        valid_floor = (sh_bool | rf_bool).astype(np.float32)
+        num = cv2.GaussianBlur(lum * valid_floor, (0, 0), sigmaX=sigma_low)
+        den = cv2.GaussianBlur(valid_floor, (0, 0), sigmaX=sigma_low)
+        y_low = np.where(den > 1e-4, num / np.maximum(den, 1e-4), lum)
+
+        # Match each shadow pixel only against surrounding ring pixels of the same floor
+        # material (similar normalized RGB chromaticity), preventing false brightening on
+        # multi-material floors (e.g. a light rug bordering dark charcoal carpet).
+        chroma = lin / np.maximum(lin.sum(axis=-1, keepdims=True), 1e-4)
+        rf_ys, rf_xs = np.nonzero(rf_bool)
+        step_r = max(1, len(rf_ys) // 512)
+        c_ring = chroma[rf_ys[::step_r], rf_xs[::step_r]]
+        y_ring = lum[rf_ys[::step_r], rf_xs[::step_r]]
+        sh_ys, sh_xs = np.nonzero(sh_bool)
+        y_ref_map = np.zeros((h, w), np.float32)
+        chunk = 4096
+        for start in range(0, len(sh_ys), chunk):
+            cy = sh_ys[start:start + chunk]
+            cx = sh_xs[start:start + chunk]
+            c_sh = chroma[cy, cx]
+            dist = np.abs(c_sh[:, None, :] - c_ring[None, :, :]).sum(axis=-1)
+            matched = dist <= 0.06
+            counts = matched.sum(axis=1)
+            good = counts >= 8
+            if good.any():
+                # Masked 40th percentile via sorted ring luminances (vectorized, conservative).
+                order = np.argsort(y_ring)
+                y_sorted = y_ring[order]
+                m_sorted = matched[good][:, order]
+                ranks = np.maximum(0, (counts[good] * 0.40).astype(int))
+                csum = np.cumsum(m_sorted, axis=1)
+                pick_col = np.argmax(csum > ranks[:, None], axis=1)
+                y_ref_map[cy[good], cx[good]] = y_sorted[pick_col]
+
+        darker = sh_bool & (y_ref_map > 0.03) & (y_low < 0.94 * y_ref_map)
         if not darker.any():
             continue
-        raw_gain = np.where(darker, np.clip(y_ref / np.maximum(y_low, 0.04), 1.0, 2.5), 1.0).astype(np.float32)
-        alpha = cv2.GaussianBlur(sh_mask.astype(np.float32), (0, 0), sigmaX=sigma_edge) * sh_bool
+        raw_gain = np.where(darker, np.clip(y_ref_map / np.maximum(y_low, 0.04), 1.0, 2.5), 1.0).astype(np.float32)
+        # Strictly zero-at-boundary feathering: blur(sh_mask) is ~0.5 on the outer edge, so
+        # remapping [0.5, 1.0] -> [0.0, 1.0] guarantees C1-smooth zero step at triangle boundaries.
+        blurred_m = cv2.GaussianBlur(sh_mask.astype(np.float32), (0, 0), sigmaX=sigma_edge)
+        alpha = np.clip((blurred_m - 0.5) * 2.0, 0.0, 1.0) * sh_bool
         gain = 1.0 + alpha * (raw_gain - 1.0)
         lin = np.clip(lin * gain[..., None], 0.0, 1.0)
         lum = 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
-        healed_px += int(darker.sum())
+        healed_px += int((darker & (alpha > 0.05)).sum())
 
     if healed_px == 0:
         return 0

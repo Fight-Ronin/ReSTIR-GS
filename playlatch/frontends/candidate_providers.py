@@ -10,9 +10,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import ssl
 import subprocess
+import sys
 import time
 from typing import Protocol
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -130,7 +134,7 @@ class HttpImageTo3DProvider:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.endpoint_url, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+        with _urlopen(req, timeout=self.timeout_s) as resp:
             payload = resp.read()
             ctype = (resp.headers.get("Content-Type") or "").lower()
 
@@ -143,15 +147,49 @@ class HttpImageTo3DProvider:
             url = meta.get("glb_url")
             if not url:
                 raise RuntimeError(f"Image-to-3D service returned JSON without 'glb_url': {meta}")
+            _validate_http_url(url)
             dl_headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
             dl_req = urllib.request.Request(url, headers=dl_headers)
-            with urllib.request.urlopen(dl_req, timeout=self.timeout_s) as dl_resp:
+            with _urlopen(dl_req, timeout=self.timeout_s) as dl_resp:
                 glb_bytes = dl_resp.read()
             if glb_bytes[:4] != b"glTF":
                 raise RuntimeError("Downloaded Image-to-3D asset is not a valid binary glTF (.glb)")
             out_glb.write_bytes(glb_bytes)
             return [out_glb]
         raise RuntimeError(f"Unexpected response from Image-to-3D endpoint ({ctype}, {len(payload)} bytes)")
+
+
+def _ssl_context():
+    """Build an SSL context using macOS system CA bundle (or certifi) when default CAs are absent."""
+    cafile = None
+    if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+        cafile = "/etc/ssl/cert.pem"
+    else:
+        try:
+            import certifi
+            cafile = certifi.where()
+        except ImportError:
+            cafile = None
+    return ssl.create_default_context(cafile=cafile)
+
+
+def _urlopen(req, *, timeout: float):
+    fn = urllib.request.urlopen
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_ctx = "context" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_ctx = True
+    if accepts_ctx:
+        return fn(req, timeout=timeout, context=_ssl_context())
+    return fn(req, timeout=timeout)
+
+
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(str(url))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Refusing non-HTTP(S) remote URL: {url!r}")
+    return str(url)
 
 
 def _png_data_uri(cutout_png: Path) -> str:
@@ -161,27 +199,44 @@ def _png_data_uri(cutout_png: Path) -> str:
 
 def _json_request(url: str, *, headers: dict[str, str], payload: dict | None = None,
                   method: str | None = None, timeout_s: float = 60.0) -> dict:
+    _validate_http_url(url)
     req_headers = dict(headers)
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method or ("POST" if data is not None else "GET"))
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read()
+    try:
+        with _urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {detail or exc.reason}") from exc
     return json.loads(raw.decode("utf-8"))
 
 
 def _download_glb(url: str, out_glb: Path, *, headers: dict[str, str] | None = None,
                   timeout_s: float = 180.0) -> Path:
+    _validate_http_url(url)
     req = urllib.request.Request(url, headers=dict(headers or {}))
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    with _urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
         glb_bytes = resp.read()
     if glb_bytes[:4] != b"glTF":
         raise RuntimeError(f"Downloaded asset from {url} is not a valid binary glTF (.glb)")
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     out_glb.write_bytes(glb_bytes)
     return out_glb
+
+
+def _remaining_timeout(deadline: float, cap_s: float = 60.0) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("Cloud Image-to-3D request timed out")
+    return min(cap_s, max(1.0, rem))
 
 
 class FalImageTo3DProvider:
@@ -223,21 +278,27 @@ class FalImageTo3DProvider:
             raise ValueError(f"FalImageTo3DProvider requires an existing cutout_png for {part_name!r}")
 
         headers = {"Authorization": f"Key {self.api_key}"}
-        image_key = "input_image_url" if "hunyuan" in self.model_id.lower() else "image_url"
-        payload = {image_key: _png_data_uri(Path(cutout_png)), **self.extra_params}
+        data_uri = _png_data_uri(Path(cutout_png))
+        model_l = self.model_id.lower()
+        if "rodin" in model_l:
+            payload = {"input_image_urls": [data_uri], **self.extra_params}
+        elif "hunyuan" in model_l:
+            payload = {"input_image_url": data_uri, **self.extra_params}
+        else:
+            payload = {"image_url": data_uri, **self.extra_params}
         if "seed" not in payload and round_idx > 1:
             payload["seed"] = 1000 + int(round_idx)
 
+        deadline = time.monotonic() + self.timeout_s
         submit_url = f"{self.queue_base}/{self.model_id}"
-        submitted = _json_request(submit_url, headers=headers, payload=payload, timeout_s=min(60.0, self.timeout_s))
+        submitted = _json_request(submit_url, headers=headers, payload=payload, timeout_s=_remaining_timeout(deadline))
         status_url = submitted.get("status_url")
         response_url = submitted.get("response_url")
         if not status_url or not response_url:
             raise RuntimeError(f"Fal queue submit returned unexpected payload: {submitted}")
 
-        deadline = time.monotonic() + self.timeout_s
         while True:
-            state = _json_request(status_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            state = _json_request(status_url, headers=headers, timeout_s=_remaining_timeout(deadline))
             status = str(state.get("status", "")).upper()
             if status == "COMPLETED":
                 break
@@ -245,9 +306,9 @@ class FalImageTo3DProvider:
                 raise RuntimeError(f"Fal Image-to-3D task failed for {part_name!r}: {state}")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for Fal Image-to-3D task ({self.model_id}) after {self.timeout_s}s")
-            self._sleep(self.poll_interval_s)
+            self._sleep(min(self.poll_interval_s, max(0.0, deadline - time.monotonic())))
 
-        result = _json_request(response_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+        result = _json_request(response_url, headers=headers, timeout_s=_remaining_timeout(deadline))
         mesh_obj = result.get("model_mesh") or result.get("model_file") or result.get("glb")
         glb_url = mesh_obj.get("url") if isinstance(mesh_obj, dict) else (mesh_obj if isinstance(mesh_obj, str) else None)
         if not glb_url:
@@ -256,7 +317,7 @@ class FalImageTo3DProvider:
             raise RuntimeError(f"Fal response missing model_mesh.url for {part_name!r}: {result}")
 
         out_glb = Path(output_dir) / f"{part_name}_fal_r{round_idx}.glb"
-        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+        return [_download_glb(glb_url, out_glb, timeout_s=_remaining_timeout(deadline, cap_s=self.timeout_s))]
 
 
 class TripoImageTo3DProvider:
@@ -293,15 +354,23 @@ class TripoImageTo3DProvider:
         self.extra_params = dict(extra_params or {})
         self._sleep = sleep_fn
 
-    def _upload_file(self, cutout_png: Path, headers: dict[str, str]) -> str:
+    def _check_tripo_response(self, payload: dict, stage: str):
+        code = payload.get("code")
+        if isinstance(code, int) and code != 0:
+            msg = payload.get("message") or payload.get("suggestion") or payload
+            raise RuntimeError(f"Tripo API error during {stage} (code={code}): {msg}")
+
+    def _upload_file(self, cutout_png: Path, headers: dict[str, str], deadline: float) -> str:
         body, content_type = _encode_multipart(
             {}, [("file", cutout_png.name, "image/png", cutout_png.read_bytes())]
         )
         up_headers = {**headers, "Content-Type": content_type}
         upload_url = f"{self.api_base}/upload" if "/v2/" in self.api_base else f"{self.api_base}/files"
+        _validate_http_url(upload_url)
         req = urllib.request.Request(upload_url, data=body, headers=up_headers, method="POST")
-        with urllib.request.urlopen(req, timeout=min(60.0, self.timeout_s)) as resp:
+        with _urlopen(req, timeout=_remaining_timeout(deadline)) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+        self._check_tripo_response(payload, "file upload")
         data = payload.get("data", payload)
         token = data.get("file_token") or data.get("image_token")
         if not token:
@@ -317,8 +386,9 @@ class TripoImageTo3DProvider:
         if cutout_png is None or not Path(cutout_png).is_file():
             raise ValueError(f"TripoImageTo3DProvider requires an existing cutout_png for {part_name!r}")
 
+        deadline = time.monotonic() + self.timeout_s
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        file_token = self._upload_file(Path(cutout_png), headers)
+        file_token = self._upload_file(Path(cutout_png), headers, deadline)
 
         is_v2 = "/v2/" in self.api_base
         if is_v2:
@@ -343,15 +413,16 @@ class TripoImageTo3DProvider:
         if "model_seed" not in body and round_idx > 1:
             body["model_seed"] = 1000 + int(round_idx)
 
-        created = _json_request(submit_url, headers=headers, payload=body, timeout_s=min(60.0, self.timeout_s))
+        created = _json_request(submit_url, headers=headers, payload=body, timeout_s=_remaining_timeout(deadline))
+        self._check_tripo_response(created, "task submit")
         task_id = (created.get("data") or created).get("task_id")
         if not task_id:
             raise RuntimeError(f"Tripo task submission did not return task_id: {created}")
 
         poll_url = f"{self.api_base}/task/{task_id}" if is_v2 else f"{self.api_base}/tasks/{task_id}"
-        deadline = time.monotonic() + self.timeout_s
         while True:
-            polled = _json_request(poll_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            polled = _json_request(poll_url, headers=headers, timeout_s=_remaining_timeout(deadline))
+            self._check_tripo_response(polled, f"poll {task_id}")
             data = polled.get("data", polled)
             status = str(data.get("status", "")).lower()
             if status == "success":
@@ -360,15 +431,17 @@ class TripoImageTo3DProvider:
                 raise RuntimeError(f"Tripo Image-to-3D task {task_id} failed for {part_name!r}: {data}")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for Tripo task {task_id} after {self.timeout_s}s")
-            self._sleep(self.poll_interval_s)
+            self._sleep(min(self.poll_interval_s, max(0.0, deadline - time.monotonic())))
 
         output = data.get("output") or {}
         glb_url = output.get("model_url") or output.get("pbr_model") or output.get("model") or output.get("base_model")
+        if isinstance(glb_url, dict):
+            glb_url = glb_url.get("url")
         if not glb_url:
             raise RuntimeError(f"Tripo task {task_id} succeeded without a model URL: {data}")
 
         out_glb = Path(output_dir) / f"{part_name}_tripo_r{round_idx}.glb"
-        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+        return [_download_glb(glb_url, out_glb, timeout_s=_remaining_timeout(deadline, cap_s=self.timeout_s))]
 
 
 class MeshyImageTo3DProvider:
@@ -381,7 +454,7 @@ class MeshyImageTo3DProvider:
         self,
         *,
         api_key: str | None = None,
-        ai_model: str = "meshy-5",
+        ai_model: str = "meshy-6-lite",
         api_base: str = "https://api.meshy.ai/openapi/v1",
         should_remesh: bool = True,
         should_texture: bool = True,
@@ -420,16 +493,16 @@ class MeshyImageTo3DProvider:
             enable_pbr=self.enable_pbr,
             **self.extra_params,
         )
+        deadline = time.monotonic() + self.timeout_s
         submit_url = f"{self.api_base}/image-to-3d"
-        created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=min(60.0, self.timeout_s))
+        created = _json_request(submit_url, headers=headers, payload=payload, timeout_s=_remaining_timeout(deadline))
         task_id = created.get("result") or created.get("id")
         if not task_id:
             raise RuntimeError(f"Meshy task submission did not return task ID: {created}")
 
         poll_url = f"{self.api_base}/image-to-3d/{task_id}"
-        deadline = time.monotonic() + self.timeout_s
         while True:
-            data = _json_request(poll_url, headers=headers, timeout_s=min(60.0, self.timeout_s))
+            data = _json_request(poll_url, headers=headers, timeout_s=_remaining_timeout(deadline))
             status = str(data.get("status", "")).upper()
             if status == "SUCCEEDED":
                 break
@@ -437,7 +510,7 @@ class MeshyImageTo3DProvider:
                 raise RuntimeError(f"Meshy Image-to-3D task {task_id} failed for {part_name!r}: {data}")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for Meshy task {task_id} after {self.timeout_s}s")
-            self._sleep(self.poll_interval_s)
+            self._sleep(min(self.poll_interval_s, max(0.0, deadline - time.monotonic())))
 
         model_urls = (data.get("output") or {}).get("model_urls") or data.get("model_urls") or {}
         glb_url = model_urls.get("glb")
@@ -445,7 +518,7 @@ class MeshyImageTo3DProvider:
             raise RuntimeError(f"Meshy task {task_id} succeeded without model_urls.glb: {data}")
 
         out_glb = Path(output_dir) / f"{part_name}_meshy_r{round_idx}.glb"
-        return [_download_glb(glb_url, out_glb, timeout_s=self.timeout_s)]
+        return [_download_glb(glb_url, out_glb, timeout_s=_remaining_timeout(deadline, cap_s=self.timeout_s))]
 
 
 CLOUD_PROVIDERS = {

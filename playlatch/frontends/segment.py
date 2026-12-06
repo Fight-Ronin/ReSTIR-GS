@@ -242,6 +242,9 @@ class DepthRegionBackend:
         return masks
 
 
+_SAM2_PREDICTOR_CACHE: dict[tuple[str, str], object] = {}
+
+
 class SAM2Backend:
     """Optional SAM2 backend (Apple Silicon MPS / CUDA / CPU) guided by calibrated 3D points."""
 
@@ -255,6 +258,13 @@ class SAM2Backend:
     def _load(self):
         if self._predictor is not None:
             return self._predictor
+        import sys
+        if sys.platform == "darwin" and "pycolmap" in sys.modules and "torch" not in sys.modules:
+            raise RuntimeError(
+                "Skipping in-process SAM2/torch load because pycolmap's OpenMP runtime is already "
+                "initialized in this macOS process (prevents duplicate libomp SIGABRT/SIGSEGV). "
+                "Run auto-select in a separate process or use backend='depth_region'."
+            )
         try:
             import torch
             from sam2.sam2_image_predictor import SAM2ImagePredictor
@@ -272,7 +282,13 @@ class SAM2Backend:
             else:
                 dev = "cpu"
         self.device = dev
+        cache_key = (self.model_id, dev)
+        cached = _SAM2_PREDICTOR_CACHE.get(cache_key)
+        if cached is not None:
+            self._predictor = cached
+            return self._predictor
         self._predictor = SAM2ImagePredictor.from_pretrained(self.model_id, device=dev)
+        _SAM2_PREDICTOR_CACHE[cache_key] = self._predictor
         return self._predictor
 
     def segment_view(self, view: ViewObservation, *, point_xy=None, neg_points_xy=(),
@@ -347,12 +363,13 @@ def resolve_backend(backend: str | MaskBackend, capture_to_gltf: np.ndarray,
     if backend == "sam2":
         return SAM2Backend(model_id=model_id)
     if backend == "auto":
-        try:
-            import sam2  # noqa: F401
-            import torch  # noqa: F401
-            return SAM2Backend(model_id=model_id)
-        except ImportError:
+        import importlib.util
+        import sys
+        if sys.platform == "darwin" and "pycolmap" in sys.modules and "torch" not in sys.modules:
             return DepthRegionBackend(capture_to_gltf)
+        if importlib.util.find_spec("sam2") is not None and importlib.util.find_spec("torch") is not None:
+            return SAM2Backend(model_id=model_id)
+        return DepthRegionBackend(capture_to_gltf)
     raise ValueError(f"Unknown segmentation backend: {backend!r} (expected 'auto', 'sam2', or 'depth_region')")
 
 
