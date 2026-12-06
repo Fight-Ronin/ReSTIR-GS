@@ -9,12 +9,11 @@ import unittest
 
 import numpy as np
 
-from playlatch.core import glb, room_export
-from playlatch.core.iol_contract import (
+from playlatch.core import glb
+from experimental.iol.iol_contract import (
     IOLReferenceRuntime, build_articulated_glb, export_from_beyond_articulation,
     revolute_lock_cabinet_bundle, toaster_cycle_bundle, validate_iol_bundle,
 )
-from playlatch.tests.test_core_scene_agnostic import make_capture, make_template
 
 
 def fixture(*relations):
@@ -425,55 +424,3 @@ class AssetTests(unittest.TestCase):
                     build_articulated_glb(path, root_name="Cabinet", links=links,
                                           iol_bundle=revolute_lock_cabinet_bundle())
                 self.assertFalse(path.exists())
-
-    def test_optional_runtime_on_export_and_revision(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            template = root / "template"
-            make_template(template)
-            (template / "room_sync.gd").write_text("extends Node3D\n")
-            source = make_capture()
-            view = source.observation(0)
-            route = dict(time=[0.0], world_to_cam=[view.world_to_cam], size=[view.size],
-                         k=[view.k], fit_stamps=[0])
-            mesh = dict(vertices=np.array([[-0.6, -0.6, -2], [0.6, -0.6, -2],
-                                           [0.6, 0.6, -2], [-0.6, 0.6, -2]]),
-                        faces=np.array([[0, 1, 2], [0, 2, 3]]), normals=np.tile([0., 0, 1], (2, 1)),
-                        colors=np.array([[220, 25, 10]] * 2, np.uint8))
-            selection = dict(capture="studio", parts=[dict(name="Panel", physics_mode="articulated",
-                             fit_stamp=0, outline=[[24, 12], [72, 12], [72, 60], [24, 60]])])
-            script = template / "iol_runtime.gd"
-            for include in (False, True):
-                room = root / str(include)
-                gen = room / "generated"
-                if include:
-                    script.write_text("extends Node\n")
-                info = room_export.export(mesh, route, source, selection, room, template=template)
-                model = gen / info["glb"]
-                doc, _ = glb.load_glb(model)
-                self.assertEqual(doc["nodes"][-1]["extras"]["physics_mode"], "articulated")
-                layout = gen / "layout.tscn"
-                field = "metadata/playlatch_iol_runtime"
-                legacy = layout.read_text()
-                if include:
-                    name = f"iol_runtime-{glb.digest(script)[:20]}.gd"
-                    line = f'{field} = "{name}"\n'
-                    self.assertEqual(legacy.replace(line, ""), legacy_layout)
-                    self.assertEqual((gen / name).read_bytes(), script.read_bytes())
-                else:
-                    legacy_layout = legacy
-                    self.assertNotIn(field, legacy)
-                result = room_export.revise_room(room, model, selection, source)
-                self.assertTrue(result["published"])
-                if include:
-                    self.assertIn(line, layout.read_text())
-                else:
-                    self.assertNotIn(field, layout.read_text())
-                script.write_text("extends Node\n# revision\n")
-                room_export.revise_room(room, model, selection, source, template=template)
-                name = f"iol_runtime-{glb.digest(script)[:20]}.gd"
-                self.assertIn(f'{field} = "{name}"\n', layout.read_text())
-                self.assertEqual((gen / name).read_bytes(), script.read_bytes())
-                script.unlink()
-                room_export.revise_room(room, model, selection, source, template=template)
-                self.assertIn(f'{field} = "{name}"\n', layout.read_text())

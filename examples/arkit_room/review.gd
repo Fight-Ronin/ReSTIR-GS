@@ -13,7 +13,6 @@ var playing := false
 var free := false
 var walking := false
 var landing_pending := false
-var wheel_steps := 0.0
 var edit_pending := false
 var moved_part: MeshInstance3D
 var saved_transform: Transform3D
@@ -100,9 +99,6 @@ func restore_part() -> void:
 func stop_walk() -> void:
     restore_part()
     restore_dynamic_parts()
-    for runtime in $Room.find_children("PlayLatchIOLRuntime", "", true, false):
-        runtime.reset_iol()
-    wheel_steps = 0.0
     walking = false
     edit_pending = false
     grab_pending = false
@@ -127,7 +123,6 @@ func _collision_controller(part: MeshInstance3D) -> Node:
 func _is_editable_part(part: MeshInstance3D) -> bool:
     return (is_instance_valid(part) and not part.get_meta("playlatch_visual_only", false)
         and not part.get_meta("playlatch_pending", false) and not part.get_meta("playlatch_blocked", false)
-        and not part.get_meta("playlatch_articulated", false)
         and str(part.get_meta("part_id", part.name)) != "RoomShell")
 
 
@@ -230,25 +225,17 @@ func ray_hit(start: Vector3, end: Vector3, exclude: Array[RID] = []) -> Dictiona
     return get_world_3d().direct_space_state.intersect_ray(query)
 
 
-func _aim_ray() -> Dictionary:
-    var start := camera.global_position
-    return ray_hit(start, start - camera.global_basis.z * PICK_RANGE, _held_exclude())
-
-
 func aimed_part() -> MeshInstance3D:
-    return _pick_part(_aim_ray())
-
-
-func _pick_part(hit: Dictionary) -> MeshInstance3D:
     var start := camera.global_position
     var end := start - camera.global_basis.z * PICK_RANGE
+    var hit := ray_hit(start, end, _held_exclude())
     var target: MeshInstance3D
     var nearest := start.distance_squared_to(end)
     if not hit.is_empty():
         nearest = start.distance_squared_to(hit.position)
         if hit.collider.is_in_group("playlatch_collider"):
             target = hit.collider.get_parent()
-        elif hit.collider.is_in_group("playlatch_dynamic_body") or hit.collider.is_in_group("playlatch_iol_joint"):
+        elif hit.collider.is_in_group("playlatch_dynamic_body"):
             target = hit.collider.get_meta("playlatch_mesh", null)
     # Visual patches have no physics shape. Test their rendered triangles only
     # in mesh coordinates and keep hits in front of the nearest solid.
@@ -268,64 +255,12 @@ func _pick_part(hit: Dictionary) -> MeshInstance3D:
     return target
 
 
-func _iol_hit(hit: Dictionary, part: MeshInstance3D) -> Dictionary:
-    if hit.is_empty() or not hit.collider.is_in_group("playlatch_iol_joint"):
-        return {}
-    if part != hit.collider.get_meta("playlatch_mesh"):
-        return {}
-    return {"part": part, "runtime": hit.collider.get_meta("iol_runtime"),
-        "joint": hit.collider.get_meta("iol_joint")}
-
-
-func aimed_iol_hit() -> Dictionary:
-    var hit := _aim_ray()
-    return _iol_hit(hit, _pick_part(hit))
-
-
-func actuate_aimed_iol(target_q: float) -> bool:
-    var hit := aimed_iol_hit()
-    if not walking or hit.is_empty():
-        return false
-    hit.runtime.propose_joint_target(hit.joint, target_q)
-    return true
-
-
-func nudge_aimed_iol(delta_q: float) -> bool:
-    var hit := aimed_iol_hit()
-    if not walking or hit.is_empty():
-        return false
-    hit.runtime.propose_joint_delta(hit.joint, delta_q)
-    return true
-
-
 func inspect_target(forward: Vector3) -> void:
-    var adjustment := wheel_steps
-    wheel_steps = 0.0
     if held_part:
         $HUD/Target.text = str(held_part.get_meta("part_id", held_part.name)) + "  [held]   ·   G drop   ·   T toss"
         edit_pending = false
         return
-    var hit := _aim_ray()
-    var part := _pick_part(hit)
-    var iol := _iol_hit(hit, part)
-    if not iol.is_empty():
-        var runtime = iol.runtime
-        var joint: String = iol.joint
-        var limits: Vector2 = runtime.get_joint_limits(joint)
-        if edit_pending:
-            edit_pending = false
-            runtime.toggle_joint(joint)
-        if adjustment != 0.0:
-            runtime.propose_joint_delta(joint, adjustment * 0.15 * (limits.y - limits.x))
-        var label := "%s · %s [%.2f / %.2f]" % [part.get_meta("part_id"), joint,
-            runtime.get_joint_q(joint), limits.y]
-        if runtime.is_joint_frozen(joint):
-            label += "  [LOCKED by IOL]"
-        var tags: PackedStringArray = runtime.get_active_sys_ap_names()
-        if not tags.is_empty():
-            label += "  " + ", ".join(tags)
-        $HUD/Target.text = label + "   ·   E actuate   ·   Wheel adjust"
-        return
+    var part := aimed_part()
     var caption := "—"
     var editable := _is_editable_part(part)
     if part:
@@ -458,8 +393,6 @@ func _unhandled_input(event: InputEvent) -> void:
                     seek(index + (1 if event.keycode == KEY_RIGHT else -1))
             KEY_ESCAPE:
                 Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-    elif walking and event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
-        wheel_steps += event.factor if event.button_index == MOUSE_BUTTON_WHEEL_UP else -event.factor
     elif (free or walking) and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT:
         Input.mouse_mode = Input.MOUSE_MODE_CAPTURED if event.pressed else Input.MOUSE_MODE_VISIBLE
     elif (free or walking) and event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:

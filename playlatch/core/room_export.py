@@ -47,8 +47,8 @@ def number(value):
 
 def normalize_part(mark):
     name = mark["name"]
-    if mark.setdefault("physics_mode", "static") not in ("static", "dynamic", "articulated"):
-        raise ValueError(f"{name}: physics_mode must be 'static' or 'dynamic' or 'articulated'")
+    if mark.setdefault("physics_mode", "static") not in ("static", "dynamic"):
+        raise ValueError(f"{name}: physics_mode must be 'static' or 'dynamic'")
     if not number(mark.get("fit_stamp")):
         raise ValueError(f"{name}: expected a numeric fit_stamp")
     mark["outline"] = polygon(mark.get("outline"))
@@ -432,18 +432,6 @@ def versioned(path):
     return target.name
 
 
-def _iol_metadata(gen, template, generated=None, layout=""):
-    field = "metadata/playlatch_iol_runtime"
-    name = _layout_string(layout, field)
-    if template is not None and (Path(template) / "iol_runtime.gd").is_file():
-        script = gen / "iol_runtime.gd"
-        shutil.copyfile(Path(template) / "iol_runtime.gd", script)
-        name = versioned(script)
-    elif name is not None:
-        _package_asset(generated, name, "iol_runtime", "gd")
-    return f'{field} = "{name}"\n' if name else ""
-
-
 def part_bounds(part, capture_to_gltf):
     corners = part.vertices[part.faces.ravel()]
     gltf = (corners @ capture_to_gltf[:3, :3].T + capture_to_gltf[:3, 3]).astype("<f4").astype(float)
@@ -597,7 +585,6 @@ def export(mesh, route, source: CaptureSource, selection, output, *, template, r
             shutil.copyfile(template / "room_sync.gd", gen / "sync.gd")
             sync_name = versioned(gen / "sync.gd")
             sync_meta = f'metadata/playlatch_sync = "{sync_name}"\n'
-        iol_meta = _iol_metadata(gen, template)
         finishes = "".join(f'\n[node name="{part.name}" parent="RoomGeometry" index="{i}"]\n'
                            'material_override = SubResource("captured")\n'
                            for i, part in enumerate(parts)
@@ -618,7 +605,7 @@ roughness = 1.0
 script = ExtResource("collision")
 metadata/playlatch_room = {json.dumps(room_id, ensure_ascii=False)}
 metadata/playlatch_capture = {json.dumps(marks["capture"])}
-{sync_meta}{iol_meta}metadata/route = ExtResource("route")
+{sync_meta}metadata/route = ExtResource("route")
 {finishes}''')
         if overlay_rows is not None:
             overlay = Path(overlay)
@@ -721,7 +708,6 @@ def revise_room(room_dir, v2_glb, selection, source: CaptureSource, edits=None, 
             sync_source = _package_asset(generated, _layout_string(layout, "metadata/playlatch_sync"), "sync", "gd")
         shutil.copyfile(sync_source, gen / "sync.gd")
         sync = versioned(gen / "sync.gd")
-        iol_meta = _iol_metadata(gen, template, generated, layout)
         if collision is None:  # Early standalone exports predate the collision resource.
             if template is None:
                 raise ValueError("Supply a template with room_collision.gd for this legacy package")
@@ -756,7 +742,7 @@ metadata/playlatch_room = {json.dumps(room_id, ensure_ascii=False)}
 metadata/playlatch_capture = {json.dumps(selection["capture"])}
 metadata/playlatch_reference = "{reference.name}"
 metadata/playlatch_sync = "{sync}"
-{iol_meta}metadata/route = ExtResource("route")
+metadata/route = ExtResource("route")
 
 ''' + "\n\n".join(anchors) + '''
 

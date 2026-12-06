@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import glb
+from playlatch.core import glb
 
 
 _COMPARISONS = {"<": operator.lt, "<=": operator.le, ">": operator.gt,

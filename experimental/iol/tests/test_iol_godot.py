@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -13,6 +14,9 @@ import numpy as np
 
 from playlatch.core import glb
 from playlatch.tests.test_dynamic_physics import BUNDLED, COMMON, LAYOUT, TEMPLATE
+
+
+IOL_GODOT = Path(__file__).resolve().parents[1] / "godot"
 
 
 def joint(name, node, hi, kind="revolute", axis=(0, 1, 0)):
@@ -399,40 +403,50 @@ func run():
 '''
 
 
+def godot_project(test, project_config):
+    requested = os.environ.get("GODOT")
+    engine = shutil.which(requested or str(BUNDLED)) or (None if requested else shutil.which("godot"))
+    if not engine:
+        if requested:
+            test.fail(f"Missing requested GODOT executable: {requested}")
+        test.skipTest("Godot unavailable")
+    game = Path(test.enterContext(TemporaryDirectory(prefix="playlatch-iol-")))
+    home = game / ".home"
+    editor_dir = home / "Library/Application Support/Godot"
+    editor_dir.mkdir(parents=True)
+    # Use the system PEM bundle when a sandboxed macOS process cannot read Keychain.
+    if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+        (editor_dir / "editor_settings-4.7.tres").write_text(
+            '[gd_resource type="EditorSettings" format=3]\n[resource]\n'
+            'network/tls/editor_tls_certificates = "/etc/ssl/cert.pem"\n')
+        project_config += '\n[network]\ntls/certificate_bundle_override="/etc/ssl/cert.pem"\n'
+    (game / "project.godot").write_text(project_config)
+    env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_DATA_HOME=str(home / "data"),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"))
+
+    def run(*args):
+        proc = subprocess.run([engine, "--headless", "--fixed-fps", "60", "--path", game,
+                               "--log-file", home / "godot.log", *args], cwd=game, env=env,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        test.assertEqual(proc.returncode, 0, proc.stdout)
+        test.assertNotIn("ERROR:", proc.stdout)
+        return proc.stdout
+
+    test.assertIn("4.7.2.", run("--version"))
+    return game, run
+
+
 class GodotIOLTests(unittest.TestCase):
     def probe(self, spec, appliance, script, runtime_location):
-        requested = os.environ.get("GODOT")
-        engine = shutil.which(requested or str(BUNDLED)) or (None if requested else shutil.which("godot"))
-        if not engine:
-            if requested:
-                self.fail(f"Missing requested GODOT executable: {requested}")
-            self.skipTest("Godot unavailable")
-        game = Path(self.enterContext(TemporaryDirectory(prefix="playlatch-iol-")))
-        home = game / "home"
-        (home / "Library/Application Support/Godot").mkdir(parents=True)
-        env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_DATA_HOME=str(home / "data"),
-                   XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"))
-
-        def run(*args):
-            proc = subprocess.run([engine, "--headless", "--fixed-fps", "60", "--path", game,
-                                   "--log-file", home / "godot.log", *args], cwd=game, env=env,
-                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-            self.assertEqual(proc.returncode, 0, proc.stdout)
-            lines = proc.stdout.splitlines()
-            for line, following in zip(lines, lines[1:] + [""]):
-                if "ERROR:" in line and "get_system_ca_certificates (platform/macos/" not in following:
-                    self.fail(proc.stdout)
-            return proc.stdout
-
-        self.assertIn("4.7.2.", run("--version"))
+        game, run = godot_project(self, (TEMPLATE / "project.godot.in").read_text())
         gen = game / "generated"
         gen.mkdir()
         write_room(gen / "room.glb", spec, appliance)
-        for file in ("review.gd", "review.tscn", "room_style.gd", "room_postprocess.gdshader"):
+        shutil.copyfile(IOL_GODOT / "review_iol.gd", game / "review.gd")
+        for file in ("review.tscn", "room_style.gd", "room_postprocess.gdshader"):
             shutil.copyfile(TEMPLATE / file, game / file)
-        shutil.copyfile(TEMPLATE / "project.godot.in", game / "project.godot")
-        shutil.copyfile(TEMPLATE / "room_collision.gd", gen / "room_collision.gd")
-        shutil.copyfile(TEMPLATE / "iol_runtime.gd", game / runtime_location)
+        shutil.copyfile(IOL_GODOT / "room_collision_iol.gd", gen / "room_collision.gd")
+        shutil.copyfile(IOL_GODOT / "iol_runtime.gd", game / runtime_location)
         layout = LAYOUT.replace("../room_collision.gd", "room_collision.gd")
         if runtime_location.endswith("versioned.gd"):
             layout += 'metadata/playlatch_iol_runtime = "iol-versioned.gd"\n'
