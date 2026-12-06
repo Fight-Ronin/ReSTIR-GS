@@ -518,7 +518,7 @@ def main(argv=None):
     assetize.add_argument("--cloud-provider", choices=("fal", "tripo", "meshy"),
                           help="Native async cloud Image-to-3D backend (reads FAL_KEY / TRIPO_API_KEY / MESHY_API_KEY)")
     assetize.add_argument("--cloud-model", metavar="MODEL",
-                          help="Optional model override for --cloud-provider (e.g. fal-ai/hunyuan3d/v2, v3.1-20260211, meshy-5)")
+                          help="Optional model override for --cloud-provider (e.g. fal-ai/hunyuan3d/v2, v3.1-20260211, meshy-6-lite)")
     assetize.add_argument("--api-key-env", metavar="VAR", help="Override environment variable holding the API key")
     assetize.add_argument("--cutout-dir", type=Path)
     assetize.add_argument("--work-dir", type=Path, help="Directory for metric briefs, round GLBs and diagnostics")

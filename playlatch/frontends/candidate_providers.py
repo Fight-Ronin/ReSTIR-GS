@@ -173,14 +173,12 @@ def _ssl_context():
     return ssl.create_default_context(cafile=cafile)
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
 def _urlopen(req, *, timeout: float):
     fn = urllib.request.urlopen
-    try:
-        params = inspect.signature(fn).parameters
-        accepts_ctx = "context" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    except (TypeError, ValueError):
-        accepts_ctx = True
-    if accepts_ctx:
+    if fn is _ORIG_URLOPEN:
         return fn(req, timeout=timeout, context=_ssl_context())
     return fn(req, timeout=timeout)
 
