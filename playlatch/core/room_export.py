@@ -175,7 +175,8 @@ def selected_faces(mesh, frame, mark):
     mesh_z, owner = depth_buffer(mesh["vertices"], mesh["faces"], rot, -rot.T @ pose[:3, 3],
                                  k, z.shape[::-1], 0.015)
     hit = owner >= 0
-    agree = hit & mask & (z > 0) & (abs(z - mesh_z) <= 0.05)
+    margin = np.maximum(0.08, 0.03 * np.maximum(z, 0.0))
+    agree = hit & mask & (z > 0) & (abs(z - mesh_z) <= margin)
     count = len(mesh["faces"])
     seen = np.bincount(owner[hit], minlength=count)
     inside = np.bincount(owner[agree], minlength=count)

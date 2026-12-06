@@ -51,7 +51,8 @@ def build_room(
     stages: dict[str, dict] = {}
 
     # 1. Optional video ingest when input_path is a raw handheld video file.
-    if src_path.is_file() and src_path.suffix.lower() in VIDEO_EXTS:
+    is_video = src_path.is_file() and src_path.suffix.lower() in VIDEO_EXTS
+    if is_video:
         cap_dir = out / "capture"
         if not (cap_dir / "transforms.json").is_file():
             from playlatch.adapters.video_ingest import ingest_video
@@ -65,11 +66,12 @@ def build_room(
     else:
         raw_dir = src_path
 
-    # 2. Freeze with shadow-plane completion (resumable).
+    # 2. Freeze (use complete_planes for sparse LiDAR captures; keep dense TSDF for monocular videos).
     frozen_dir = out / "frozen"
+    use_complete_planes = not is_video
     if not (frozen_dir / "mesh.npz").is_file():
-        adapter.freeze(raw_dir, frozen_dir, complete_holes=False, complete_planes=True, smooth_iters=2)
-        stages["freeze"] = {"frozen_dir": str(frozen_dir), "complete_planes": True}
+        adapter.freeze(raw_dir, frozen_dir, complete_holes=False, complete_planes=use_complete_planes, smooth_iters=2)
+        stages["freeze"] = {"frozen_dir": str(frozen_dir), "complete_planes": use_complete_planes}
     else:
         stages["freeze"] = {"resumed": True, "frozen_dir": str(frozen_dir)}
 

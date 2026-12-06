@@ -145,7 +145,8 @@ def _cluster_interior_faces(vertices: np.ndarray, faces: np.ndarray, interior_id
 
 def _interior_seed_pixel(mask: np.ndarray) -> tuple[int, int]:
     """Return the deepest interior pixel (maximum distance-transform) inside a binary 2D mask."""
-    dt = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    padded = np.pad(mask.astype(np.uint8), 1, mode="constant", constant_values=0)
+    dt = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
     y, x = np.unravel_index(int(np.argmax(dt)), dt.shape)
     return int(x), int(y)
 
@@ -298,7 +299,8 @@ def audit_room(
         room_h = max(float(z_ceil - z_floor), 1.5)
         is_wall_trim = min(float(span[0]), float(span[1])) < 0.18 and float(span[2]) > 1.4
         is_full_height_arch = float(bmax[2]) >= (z_ceil - 0.25) and float(span[2]) >= 0.72 * room_h
-        if max_dim < 0.22 or vol < 0.008 or fp_area > 0.35 * room_area_xy or is_wall_trim or is_full_height_arch:
+        is_flat_sheet = float(span[2]) < 0.08
+        if max_dim < 0.22 or vol < 0.008 or fp_area > 0.35 * room_area_xy or is_wall_trim or is_full_height_arch or is_flat_sheet:
             continue
         floor_contact = bool(bmin[2] <= z_floor + 0.16)
         # Normal-roughness score: dispersion of non-flat normals around dominant axes.
@@ -355,6 +357,7 @@ def audit_room(
     proposals: list[dict] = []
     for k, item in enumerate(filtered):
         best_px = 0
+        best_view_score = -1.0
         best_stamp = None
         best_seed = None
         best_bbox = None
@@ -365,12 +368,19 @@ def audit_room(
             px = int(mask.sum())
             if px >= 120:
                 obs_count += 1
-            if px > best_px:
-                ys, xs = np.nonzero(mask)
+            if px < 120:
+                continue
+            ys, xs = np.nonzero(mask)
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            w_img, h_img = obs.size
+            n_clipped = int(x0 <= 4) + int(x1 >= w_img - 5) + int(y0 <= 4) + int(y1 >= h_img - 5)
+            view_score = float(px) * (0.35 ** n_clipped)
+            if view_score > best_view_score:
+                best_view_score = view_score
                 best_px = px
                 best_stamp = stamp
                 best_seed = _interior_seed_pixel(mask)
-                best_bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+                best_bbox = [x0, y0, x1, y1]
         if best_stamp is None or best_px < 200:
             continue
         # Deterministic worth score: screen visibility * floor standing * geometry defect need.
